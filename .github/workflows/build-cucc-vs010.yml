@@ -1,0 +1,225 @@
+#
+# CUCC VS010（AP-MP02.1，IPQ5018 + QCN6122 + QCA8337，256MB NAND）单机型编译
+# 源码：Quens/IPQ50XX-OpenWrt-NSS（NSS offload 树，apk，内核 6.18）
+# 只构建一个设备，产物为 squashfs-sysupgrade.bin / factory.ubi
+#
+# 网口修正（fix_ports=true，默认开）：源码树里的 VS010 映射错位一格且多一个
+# 无插座的 lan4。修正后与 CMLYQ706X 一致：
+#   gmac0 -> lan3 | qca8337 port2 -> wan | port3 -> lan1 | port4 -> lan2
+#
+name: Build CUCC VS010
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Quens/IPQ50XX-OpenWrt-NSS 的分支或 commit'
+        required: false
+        default: 'c3po-tag-8021q'
+      fix_ports:
+        description: '修正网口映射（关掉则编原厂映射，会生成 lan4）'
+        type: boolean
+        required: false
+        default: true
+      runner:
+        description: 'runner 镜像'
+        required: false
+        default: 'ubuntu-26.04'
+      make_jobs:
+        description: '并行数（空 = nproc）'
+        required: false
+        default: ''
+
+concurrency:
+  group: build-cucc-vs010
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SRC_REPO: https://github.com/Quens/IPQ50XX-OpenWrt-NSS.git
+  SRC_REF: ${{ github.event.inputs.source_ref || 'c3po-tag-8021q' }}
+  FIX_PORTS: ${{ github.event.inputs.fix_ports || 'true' }}
+  DEVICE: cucc_vs010
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    name: VS010
+    runs-on: ${{ github.event.inputs.runner || 'ubuntu-26.04' }}
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update || true
+          sudo apt-get install -y bzip2 g++ gawk gcc git glibc-source libncurses-dev make \
+            rsync unzip file wget curl patch perl python3 python3-distutils libssl-dev \
+            zlib1g-dev device-tree-compiler bc time swig cpio xxd
+
+      - name: Clone source
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /workdir
+          sudo chown "$USER:$GROUPS" /workdir
+          cd /workdir
+          git clone --branch "$SRC_REF" --single-branch "$SRC_REPO" openwrt
+          cd openwrt
+          echo "source: $SRC_REPO @ $SRC_REF"
+          git log -1 --format='commit %H%n%ci%n%s'
+          ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+
+      - name: Fix VS010 network ports
+        if: ${{ env.FIX_PORTS == 'true' }}
+        run: |
+          set -euo pipefail
+          cd openwrt
+          python3 "$GITHUB_WORKSPACE/vs010/fix-ports.py" \
+            target/linux/qualcommax/dts/ipq5018-cucc-vs010.dts \
+            target/linux/qualcommax/ipq50xx/base-files/etc/board.d/02_network
+          echo "== git diff =="
+          git --no-pager diff --stat
+          git --no-pager diff
+
+      - name: Update feeds
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Assemble .config (single device)
+        run: |
+          set -euo pipefail
+          cd openwrt
+          CI=.github/ci/ipq50xx
+          {
+            cat "$CI/common.config"
+            grep -vE '^CONFIG_TARGET_DEVICE_' "$CI/256m.config"
+            echo "CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${DEVICE}=y"
+          } > .config
+          make defconfig
+
+          # 只允许一个设备，且设备包不能被 defconfig 悄悄丢掉
+          n=$(grep -cE '^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_[^=]+=y' .config || true)
+          echo "selected devices: $n"
+          grep -E '^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_' .config || true
+          if [ "$n" != "1" ] || ! grep -qx "CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${DEVICE}=y" .config; then
+            echo "::error::defconfig 没有只留下 ${DEVICE}"
+            exit 1
+          fi
+          for sym in CONFIG_NSS_MEM_PROFILE_LOW CONFIG_NSS_FIRMWARE_VERSION_12_2 \
+                     CONFIG_PACKAGE_nss-tools-dwmac CONFIG_PACKAGE_nss-firmware \
+                     CONFIG_ATH11K_NSS_SUPPORT CONFIG_PACKAGE_luci; do
+            grep -qx "${sym}=y" .config || { echo "::error::defconfig 丢了 $sym"; exit 1; }
+          done
+          ./scripts/diffconfig.sh > "$GITHUB_WORKSPACE/diffconfig-vs010.txt"
+          head -40 "$GITHUB_WORKSPACE/diffconfig-vs010.txt"
+
+      - name: Download sources
+        timeout-minutes: 90
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000
+          GIT_HTTP_LOW_SPEED_TIME: 60
+          CURL_OPTIONS: --speed-limit 1000 --speed-time 60
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ok=0
+          for attempt in 1 2 3; do
+            if timeout --kill-after=60 25m make download -j"$(nproc)"; then ok=1; break; fi
+            echo "::warning::download attempt $attempt 失败或超时"
+            find dl -maxdepth 1 -name '*.dl' -printf '::warning::未完成: %f (%s bytes)\n' 2>/dev/null || true
+            sleep 5
+          done
+          [ "$ok" = 1 ] || { echo "::error::源码三轮都没下全"; exit 1; }
+          df -h / | tail -1
+
+      - name: Build
+        env:
+          JOBS: ${{ github.event.inputs.make_jobs }}
+        run: |
+          set -euo pipefail
+          cd openwrt
+          j="${JOBS:-$(nproc)}"
+          echo "make -j$j"
+          if ! make -j"$j" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -40; then
+            echo "::error::并行编译失败，串行复跑看真实报错"
+            make -j1 V=s 2>&1 | tail -300 | tee -a "$GITHUB_WORKSPACE/build.log"
+            exit 1
+          fi
+          df -h / | tail -1
+
+      - name: Collect images
+        id: images
+        run: |
+          set -euo pipefail
+          cd openwrt
+          out="$GITHUB_WORKSPACE/out"
+          mkdir -p "$out"
+          d=bin/targets/qualcommax/ipq50xx
+          ls -lh "$d" || true
+          find "$d" -maxdepth 1 -type f \
+            \( -name "*${DEVICE}*" -o -name 'sha256sums' -o -name 'profiles.json' \) -exec cp {} "$out"/ \;
+          echo "== 产物 =="
+          ls -lh "$out"
+          ls "$out" | grep -q "${DEVICE}" || { echo "::error::没找到 ${DEVICE} 的镜像"; exit 1; }
+          ( cd "$out" && sha256sum * > SHA256SUMS.vs010 && cat SHA256SUMS.vs010 )
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vs010-build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Upload images as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cucc-vs010-${{ github.run_number }}
+          path: |
+            out/*
+            diffconfig-vs010.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="vs010-$(date -u +%Y.%m.%d)"
+          base="$tag"; n=2
+          while gh release view "$base" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+            base="${tag}-${n}"; n=$((n+1))
+          done
+          {
+            echo "CUCC VS010（AP-MP02.1 / IPQ5018 + QCN6122 + QCA8337，256MB NAND），单机型构建。"
+            echo
+            echo "源码 \`Quens/IPQ50XX-OpenWrt-NSS@${SRC_REF}\`，kernel 6.18，NSS offload，apk。"
+            echo "网口修正：$([ "$FIX_PORTS" = true ] && echo '已应用（同 CMLYQ706X）' || echo '未应用')"
+            echo
+            echo '```'
+            echo "gmac0(IPQ5018 GE PHY) -> lan3"
+            echo "qca8337 port2 -> wan | port3 -> lan1 | port4 -> lan2  (port1 无插座，已删)"
+            echo '```'
+            echo
+            echo "刷写：\`openwrt-qualcommax-ipq50xx-cucc_vs010-squashfs-sysupgrade.bin\`"
+            echo "首次从原厂固件装：\`*-factory.ubi\`，写 UBI 的另一个 slot。"
+          } > notes.md
+          gh release create "$base" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$base" --notes-file notes.md \
+            out/*
