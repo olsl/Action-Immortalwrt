@@ -114,6 +114,18 @@ jobs:
       id: compile
       run: |
         cd openwrt
+        # rust 1.96 的 Makefile 硬编码 --set=llvm.download-ci-llvm=true，
+        # 会去 ci-artifacts.rust-lang.org 下载对应 commit 的预编译 LLVM(rust-dev)，
+        # 该构建产物已被官方清理(404)，导致 host-compile 失败。
+        # 官方建议改为 false（用系统/源码 LLVM 构建）。这里最小改动 patch 之。
+        RUST_MK="feeds/packages/lang/rust/Makefile"
+        if [ -f "$RUST_MK" ]; then
+          sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RUST_MK"
+          echo "=== patched rust Makefile ==="
+          grep -n 'download-ci-llvm' "$RUST_MK"
+        else
+          echo "WARN: $RUST_MK not found, skip patch"
+        fi
         echo -e "$(nproc) thread compile"
         make -j$(nproc) || make -j1 || make -j1 V=s
         echo "status=success" >> $GITHUB_OUTPUT
