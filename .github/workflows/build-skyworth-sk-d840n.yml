@@ -30,18 +30,32 @@ jobs:
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-        sudo docker image prune --all --force
+        # 注意：不要 rm -rf /etc/apt/sources.list.d/*，24.04 的 runner 把主源就放在这里，
+        # 删掉之后 apt 一个包都找不到（上一轮就是这样挂的）。只清第三方仓库。
+        sudo rm -f /etc/apt/sources.list.d/azure-cli.list \
+                   /etc/apt/sources.list.d/github-cli.list \
+                   /etc/apt/sources.list.d/microsoft-prod.list \
+                   /etc/apt/sources.list.d/puppet*.list \
+                   /etc/apt/sources.list.d/google*.list 2>/dev/null || true
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
         sudo -E apt-get -qq update
-        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+        PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
           bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
           g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
           libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
           libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
           p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils qemu-utils re2c rsync \
-          scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
-        sudo -E apt-get -qq autoremove --purge
-        sudo -E apt-get -qq clean
+          scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd"
+        # 整批装，缺哪个不影响其它；再逐个补装漏网的，确保 build-essential 等核心一定在位
+        sudo -E apt-get -qq install -y --no-install-recommends $PKGS || true
+        for p in $PKGS; do
+          dpkg -s "$p" >/dev/null 2>&1 || sudo -E apt-get -qq install -y --no-install-recommends "$p" || echo "SKIP(不可用): $p"
+        done
+        echo "=== 核心工具自检 ==="
+        for p in build-essential gcc g++ make python3 rsync wget git flex bison libncurses-dev zlib1g-dev libssl-dev device-tree-compiler; do
+          printf "%-24s %s\n" "$p" "$(dpkg -s $p 2>/dev/null | awk '/^Status/{print $NF}')"
+        done
+        sudo -E apt-get -qq clean || true
         sudo timedatectl set-timezone "$TZ"
         sudo mkdir -p /workdir
         sudo chown $USER:$GROUPS /workdir
