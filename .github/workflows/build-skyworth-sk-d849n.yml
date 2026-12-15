@@ -102,6 +102,49 @@ jobs:
         echo "=== zte-wlan-caldata(提供 zte-mtwifi-support) 是否存在 ==="
         ls package/zte/zte-wlan-caldata/Makefile
 
+    - name: Patch WEXT symbols for closed-source mtwifi
+      run: |
+        cd openwrt
+        # 失败根因：mt_wifi.ko 引用 iwe_stream_add_event / iwe_stream_add_point。
+        # 这两个符号在 Linux 7.x 里由 net/wireless/wext-compat.c 提供，编译条件
+        # 是 CONFIG_CFG80211_WEXT=y（wext-compat 隶属于 cfg80211）。
+        # 而该包 Makefile 的 KCONFIG 只写了 WEXT_CORE/PROC/SPY/PRIV，漏了
+        # CFG80211 和 CFG80211_WEXT；target 的 config-7.3 又显式
+        # "# CONFIG_CFG80211 is not set"，两处叠加使 modpost 报 undefined symbol。
+        # 这里两处都补上，确保内核真正编译出 wext-compat.o 并导出该符号。
+        MK=package/zte/zte-mt7916-mtwifi/Makefile
+        python3 - "$MK" <<'PY'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        if 'CONFIG_CFG80211_WEXT' not in s:
+            s = s.replace(
+                "\tCONFIG_WEXT_PRIV=y",
+                "\tCONFIG_WEXT_PRIV=y \\\n\tCONFIG_CFG80211=y \\\n\tCONFIG_CFG80211_WEXT=y",
+                1)
+            open(p, 'w').write(s)
+            print("KCONFIG patched")
+        else:
+            print("KCONFIG already contains CFG80211_WEXT")
+        PY
+
+        KCONF=target/linux/zte/zx279133/config-7.3
+        for opt in CONFIG_CFG80211 CONFIG_CFG80211_WEXT CONFIG_WIRELESS_EXT \
+                   CONFIG_WEXT_CORE CONFIG_WEXT_PROC CONFIG_WEXT_SPY CONFIG_WEXT_PRIV; do
+          if grep -qE "^${opt}=" "$KCONF"; then
+            sed -i "s|^${opt}=.*|${opt}=y|" "$KCONF"
+          elif grep -qE "^# ${opt} is not set" "$KCONF"; then
+            sed -i "s|^# ${opt} is not set|${opt}=y|" "$KCONF"
+          else
+            echo "${opt}=y" >> "$KCONF"
+          fi
+        done
+
+        echo "=== 包 KCONFIG 现状 ==="
+        sed -n '/KCONFIG:=/,/FILES:/p' "$MK"
+        echo "=== target config-7.3 无线相关现状 ==="
+        grep -nE "^CONFIG_(CFG80211|WEXT|WIRELESS_EXT)" "$KCONF"
+
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
