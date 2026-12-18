@@ -8,9 +8,9 @@
 # 只占用原厂空闲的 kernel1 (32M @ 0x2200000) 与 plugin_data UBI (96M @ 0x9c00000)。
 # 刷坏时在 U-Boot 里把 bootcmd 切回原厂即可，原厂数据分区一个字节都不会被动。
 #
-# Wi-Fi：next 分支内核内的主线 mt7915e (mt76) + 板级 hotplug 从只读 "wlan"
-# 分区提取本机 4 KiB 射频校准；取不到时回落到 base-files 内置的
-# mt7916_eeprom_default.bin（本机原厂校准已损毁的机器靠这个兜底）。
+# Wi-Fi：MTK 闭源 mtwifi（kmod-zte-mt7916-mtwifi，由 workflow 从历史提交恢复）。
+# 校准走 zte-mtwifi-support 的 preinit，本仓库 files/lib/preinit 里有一份覆盖版：
+# 优先从只读 "wlan" 分区抽本机 4 KiB 校准，抽不到用内置默认校准兜底。
 # 1x 2.5G RTL8221B/RTL8226 (@ MDIO1 PHY5) + 3x 1G + dual USB + GN28L95 BOSA。
 
 define Device/skyworth_sk-d849n-cm
@@ -20,8 +20,7 @@ define Device/skyworth_sk-d849n-cm
   DEVICE_DTS := zx279133-skyworth-d849n-cm
   KERNEL_SIZE := 32768k
   DEVICE_PACKAGES += \
-	wpad-openssl iw wifi-scripts wireless-regdb \
-	kmod-mt7915e \
+	wpad-openssl iwinfo wireless-tools luci-mod-network \
 	kmod-nft-tproxy kmod-nft-socket kmod-inet-diag kmod-nf-conntrack-netlink \
 	kmod-tcp-bbr \
 	kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3 \
