@@ -119,9 +119,12 @@ end
 function wifi(cmd, devname)
 	local mtkwifi = require("mtkwifi")
 	local devs, l1parser = mtkwifi.__get_l1dat()
-	l1parser.creat_link_for_nvram()
 	if not devs or not l1parser then
 		return wifi_orig(cmd, devname)
+	end
+	-- l1dat_parser 里不一定实现该函数，缺失时不能阻断整个 wifi 流程
+	if l1parser.creat_link_for_nvram then
+		pcall(l1parser.creat_link_for_nvram)
 	end
 
 	if devname then

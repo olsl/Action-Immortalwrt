@@ -168,15 +168,15 @@ jobs:
                  target/linux/zte/zx279133/base-files/etc/uci-defaults/99-sk-d849n-smp \
                  target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
                  target/linux/zte/zx279133/base-files/etc/hotplug.d/net/30-sk-d849n-rps \
-                 target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata
+                 target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzz-sk-d849n-wifi
         echo "=== overlay 落地自检 ==="
         for f in \
           target/linux/zte/image/boards/community/skyworth_sk-d849n-cm.mk \
           target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts \
           target/linux/zte/modules.mk \
           target/linux/zte/config-7.3 \
-          target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp \
-          target/linux/zte/zx279133/base-files/lib/firmware/mediatek/mt7916_eeprom_default.bin ; do
+          target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
         echo "=== 分区表关键项（kernel1 32M@0x2200000 / ubi 96M@0x9c00000 / wlan+awifi 只读）==="
@@ -201,12 +201,18 @@ jobs:
           mkdir -p openwrt/files
           cp -a files/. openwrt/files/
         fi
+        # 执行位兜底：git 里若是 644，镜像里 /sbin/wifi 会 Permission denied，无线永远起不来
+        chmod +x openwrt/files/sbin/wifi \
+                 openwrt/files/etc/init.d/mtwifi-bootstrap \
+                 openwrt/files/lib/preinit/81_zte_mtwifi_caldata 2>/dev/null || true
+        find openwrt/files -type f -path '*/uci-defaults/*' -exec chmod +x {} \; 2>/dev/null || true
+        ls -l openwrt/files/sbin/wifi openwrt/files/etc/init.d/mtwifi-bootstrap openwrt/files/lib/preinit/81_zte_mtwifi_caldata
         [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
         echo "=== 自定义文件落地自检（闭源 mtwifi 的用户态一件都不能少）==="
         cd openwrt
         for f in \
           files/lib/preinit/81_zte_mtwifi_caldata \
-          files/lib/firmware/mediatek/mt7916_eeprom_default.bin \
+          files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin \
           files/lib/wifi/mtwifi.lua \
           files/sbin/wifi \
           files/usr/lib/lua/mtkwifi.lua \
@@ -217,6 +223,12 @@ jobs:
           files/etc/wireless/mt7916/mt7916.dbdc.b1.dat ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
+        # 闭源 mtwifi 按 l1profile 的 0xA0000 读 EEPROM，尺寸不对会整体放弃加载
+        e=$(stat -c%s files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin)
+        [ "$e" = "655360" ] || { echo "FATAL: 内置 EEPROM 尺寸 $e != 655360" >&2; exit 1; }
+        head -c 2 files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin | od -An -tx1 | grep -q '16 79' \
+          || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
+        echo "OK   EEPROM 尺寸与魔数校验通过"
 
     - name: Defconfig and verify
       run: |

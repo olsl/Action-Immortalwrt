@@ -1,15 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# 这是 zte-mtwifi-support 包里 /lib/preinit/81_zte_mtwifi_caldata 的覆盖版本：
-# rootfs 组装时 files/ 最后落地，会盖掉包里那份同名脚本。
+# zte-mtwifi-support 包里 /lib/preinit/81_zte_mtwifi_caldata 的覆盖版本。
 #
-# 原版逻辑：wlan 分区里抽不到本机 EEPROM 就直接 return 0，结果
-# /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 都不存在，
-# 闭源 mtwifi 驱动必然报 MT7916 not found，ra0/rax0 一个都不出。
-#
-# 这里补的唯一一条是兜底：抽不到就用固件内置的 mt7916_eeprom_default.bin
-# 顶上，让 l1profile 与 EEPROM 一定就位，无线至少能用默认校准起来。
+# 关键事实（2026-12-18 实机取证）：
+#   * MT7916AN 的闭源 mtwifi 按 l1profile 的 INDEX0_EEPROM_size 读 EEPROM，
+#     本机原厂取值 0xA0000（655360 字节）；喂 4KiB 桩会导致驱动整段放弃，
+#     表现就是只出 ra0、MAC 全 0、5G rax0 不出现。
+#   * 本机原厂 EEPROM 已从原厂 rootfs 的 JFFS2 里取出（明文，含真实 MAC），
+#     随镜像内置在 /etc/wireless/mt7916/e2p/MT7916_EEPROM.bin。
+#   * "wlan" MTD 分区里是厂商加密容器，抽不出明文校准，只能当次要来源。
+
+EEPROM_SIZE_HEX=0xa0000
+EEPROM_KEEP=/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin
 
 zte_mtwifi_has_pcie_wifi() {
 	local st
@@ -23,47 +26,42 @@ zte_mtwifi_has_pcie_wifi() {
 }
 
 zte_mtwifi_stage_caldata() {
-	local stage="/tmp/zte-mtwifi/MT7916_EEPROM.bin"
-	local stage_mt76="/tmp/zte-mtwifi/mt7916_eeprom.bin"
-	local fallback="/lib/firmware/mediatek/mt7916_eeprom_default.bin"
-	local sz_hex
+	local tmp=/tmp/zte-mtwifi
+	local cand=$tmp/MT7916_EEPROM.bin
+	local size
 
 	zte_mtwifi_has_pcie_wifi || return 0
 
-	mkdir -p /tmp/zte-mtwifi /lib/firmware/e2p /lib/firmware/mediatek \
-		 /etc/wireless/mt7916
+	mkdir -p "$tmp" /lib/firmware/e2p /etc/wireless/mt7916/e2p
 
-	# 1) 首选：从只读 "wlan" 分区抽本机逐台校准
-	if [ -x /usr/sbin/zte-wlan-caldata ] && grep -q '"wlan"' /proc/mtd 2>/dev/null; then
-		if [ ! -s "$stage" ] || [ ! -s "$stage_mt76" ]; then
-			/usr/sbin/zte-wlan-caldata -o "$stage" -e "$stage_mt76" >/dev/null 2>&1
+	# 1) 先从 wlan 分区尝试抽本机逐台校准（CU/CT 版布局可用；CM 版是加密体，
+	#    抽出来的尺寸不会是 0xA0000，后面会被判为无效）
+	if [ -x /usr/sbin/zte-wlan-caldata ]; then
+		/usr/sbin/zte-wlan-caldata -e "$cand" >/dev/null 2>&1
+	fi
+
+	# 2) 只有尺寸严格等于 0xA0000 的才算有效校准，覆盖内置那份
+	if [ -s "$cand" ]; then
+		size=$(wc -c < "$cand" | tr -d ' ')
+		if [ "$size" = "655360" ]; then
+			cp -f "$cand" "$EEPROM_KEEP" 2>/dev/null
+			logger -t mtwifi-caldata "使用 wlan 分区抽出的本机校准 (${size} bytes)"
+		else
+			logger -t mtwifi-caldata "wlan 分区校准尺寸 ${size} != 655360，保留内置校准"
 		fi
 	fi
 
-	# 2) 兜底：抽不到（分区被抹 / 本机没有校准）就用内置默认校准
-	if [ ! -s "$stage" ] && [ -s "$fallback" ]; then
-		cp "$fallback" "$stage"
-		logger -t mtwifi-caldata "wlan 分区无本机校准，改用内置 mt7916_eeprom_default.bin"
-	fi
-	if [ ! -s "$stage_mt76" ] && [ -s "$fallback" ]; then
-		cp "$fallback" "$stage_mt76"
-	fi
+	[ -s "$EEPROM_KEEP" ] || {
+		logger -t mtwifi-caldata "内置 EEPROM 缺失，无线将无法启动"
+		return 1
+	}
 
-	[ -s "$stage" ] || return 0
+	# 3) 摆好闭源 mtwifi 可能读取的所有路径
+	ln -sf "$EEPROM_KEEP" /lib/firmware/MT7916_EEPROM.bin
+	ln -sf "$EEPROM_KEEP" /lib/firmware/e2p/MT7916_EEPROM.bin
 
-	# 3) 摆好闭源 mtwifi 需要的全部路径
-	ln -sf "$stage" /lib/firmware/MT7916_EEPROM.bin
-	ln -sf "$stage" /lib/firmware/e2p/MT7916_EEPROM.bin
-	[ -e /etc/wireless/mt7916/MT7916_EEPROM.bin ] || \
-		ln -sf "$stage" /etc/wireless/mt7916/MT7916_EEPROM.bin
-
-	# 主线的 4 KiB 切片也一并对齐，避免两个驱动栈抢不同文件
-	ln -sf "$stage_mt76" /lib/firmware/mt7916_eeprom.bin
-	ln -sf "$stage_mt76" /lib/firmware/mediatek/mt7916_eeprom.bin
-
-	# 4) l1profile.dat：mtwifi 只有拿到它才会去加载 ra0/rax0
+	# 4) l1profile.dat：EEPROM_size 必须与真实文件尺寸一致（0xA0000）
 	if [ ! -s /etc/wireless/l1profile.dat ]; then
-		sz_hex=$(printf "0x%x" "$(wc -c < "$stage" | tr -d ' ')")
 		cat > /etc/wireless/l1profile.dat <<EOF
 Default
 INDEX0=MT7916
@@ -71,7 +69,7 @@ INDEX0_profile_path=/etc/wireless/mt7916/mt7916.dbdc.b0.dat;/etc/wireless/mt7916
 INDEX0_init_script=/lib/wifi/mtwifi.lua;/lib/wifi/mtwifi.lua
 INDEX0_init_compatible=mtwifi;mtwifi
 INDEX0_EEPROM_offset=0x0
-INDEX0_EEPROM_size=${sz_hex}
+INDEX0_EEPROM_size=${EEPROM_SIZE_HEX}
 INDEX0_EEPROM_name=e2p/MT7916_EEPROM.bin
 INDEX0_main_ifname=ra0;rax0
 INDEX0_ext_ifname=ra;rax

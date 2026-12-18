@@ -566,7 +566,10 @@ function mtkwifi.__setup_vifs(cfgs, devname, mainidx, subidx)
     local dev_idx = ""
 
 
-    prefix = l1dat and l1dat[dridx][devname].ext_ifname or dbdc_prefix[mainidx][subidx]
+    local dev = l1dat and dridx and l1dat[dridx] and l1dat[dridx][devname]
+    local fallback_prefix = dbdc_prefix[mainidx] and dbdc_prefix[mainidx][subidx]
+
+    prefix = dev and dev.ext_ifname or fallback_prefix
 
     dev_idx = string.match(devname, "(%w+)")
 
@@ -581,7 +584,7 @@ function mtkwifi.__setup_vifs(cfgs, devname, mainidx, subidx)
         vifs[j] = {}
         vifs[j].vifidx = j -- start from 1
         dev_idx = string.match(devname, "(%w+)")
-        main_ifname = l1dat and l1dat[dridx][devname].main_ifname or dbdc_prefix[mainidx][subidx].."0"
+        main_ifname = dev and dev.main_ifname or (fallback_prefix and (fallback_prefix.."0"))
 
         mtkwifi.debug("setup_vifs", prefix, dev_idx, mainidx, subidx)
 
