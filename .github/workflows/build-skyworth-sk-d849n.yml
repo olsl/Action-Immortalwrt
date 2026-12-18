@@ -229,6 +229,27 @@ jobs:
         echo "=========== 设备 ==========="
         grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE' .config
 
+    # 全量编译一次要两个半小时，其中大部分是重复劳动：
+    # 每次 CI 都是全新 runner，OpenWrt 的编译产物与源码包缓存全丢。
+    # 这两个缓存让"改个 config 再编一次"从 2.5h 降到 40min 级别。
+    - name: Restore ccache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.ccache
+          openwrt/.ccache
+        key: ccache-${{ github.sha }}
+        restore-keys: |
+          ccache-
+
+    - name: Restore download cache
+      uses: actions/cache@v4
+      with:
+        path: openwrt/dl
+        key: dl-${{ hashFiles('skyworth-sk-d849n.config', '.github/workflows/build-skyworth-sk-d849n.yml') }}
+        restore-keys: |
+          dl-
+
     - name: Download package
       id: package
       run: |
