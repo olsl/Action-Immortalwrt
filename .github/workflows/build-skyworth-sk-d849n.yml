@@ -1,8 +1,13 @@
 #
-# 创维 SK-D849N CU (中兴 ZX279133) - ZWRT / ImmortalWrt 7.x
-# 用途: PON 光口直拨 + 旁路由 OpenClash(TProxy) + MT7916 Wi-Fi 6（MTK 闭源 mtwifi 驱动）
+# 创维 SK-D849N CM（中国移动版）— 中兴 ZX279133 + MT7916AN Wi-Fi 6
 #
-name: Build SK-D849N CU (ZX279133) ZWRT mtwifi
+# 基线：fxfall/ZWRT next @ d3e73022（锁定提交，Linux 7.3，自带 PCIe 驱动
+#       242-pci-zx279133-pcie 与 pinctrl 110）
+# 无线：主线 mt7915e (mt76)；本机校准从只读 "wlan" 分区抽取，抽不到回落默认校准
+# 分区：无损双系统 —— 原厂分区全部只读保留，只写 kernel1 (32M@0x2200000)
+#       与 plugin_data UBI (96M@0x9c00000)
+#
+name: Build SK-D849N CM (ZX279133) ZWRT mt7915e
 
 on:
   repository_dispatch:
@@ -10,7 +15,7 @@ on:
 
 env:
   REPO_URL: https://github.com/fxfall/ZWRT
-  REPO_BRANCH: master
+  REPO_COMMIT: d3e73022c7eadf5e5f6b7bc523175f0337638af0
   CONFIG_FILE: skyworth-sk-d849n.config
   RELEASE_FILE: skyworth-sk-d849n-release.txt
   UPLOAD_BIN_DIR: false
@@ -31,7 +36,7 @@ jobs:
         DEBIAN_FRONTEND: noninteractive
       run: |
         # 注意：不要 rm -rf /etc/apt/sources.list.d/*，24.04 的 runner 把主源就放在这里，
-        # 删掉之后 apt 一个包都找不到（上一轮就是这样挂的）。只清第三方仓库。
+        # 删掉之后 apt 一个包都找不到。只清第三方仓库。
         sudo rm -f /etc/apt/sources.list.d/azure-cli.list \
                    /etc/apt/sources.list.d/github-cli.list \
                    /etc/apt/sources.list.d/microsoft-prod.list \
@@ -46,7 +51,6 @@ jobs:
           libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
           p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils qemu-utils re2c rsync \
           scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd"
-        # 整批装，缺哪个不影响其它；再逐个补装漏网的，确保 build-essential 等核心一定在位
         sudo -E apt-get -qq install -y --no-install-recommends $PKGS || true
         for p in $PKGS; do
           dpkg -s "$p" >/dev/null 2>&1 || sudo -E apt-get -qq install -y --no-install-recommends "$p" || echo "SKIP(不可用): $p"
@@ -60,14 +64,17 @@ jobs:
         sudo mkdir -p /workdir
         sudo chown $USER:$GROUPS /workdir
 
-    - name: Clone source code
+    - name: Clone source code at pinned commit
       working-directory: /workdir
       run: |
         df -hT $PWD
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
+        git clone $REPO_URL openwrt
+        cd openwrt
+        git checkout "$REPO_COMMIT"
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
-        echo "=== 源码 commit ==="
-        git -C openwrt log -1 --format='%H %cd %s'
+        echo "=== 实际源码 commit（必须等于 $REPO_COMMIT）==="
+        git log -1 --format='%H %cd %s'
+        test "$(git rev-parse HEAD)" = "$REPO_COMMIT" || { echo "FATAL: 基线提交不一致" >&2; exit 1; }
 
     - name: Update feeds
       run: |
@@ -82,134 +89,42 @@ jobs:
         echo "=== openclash 包是否存在 ==="
         ls -d package/feeds/openclash/* 2>/dev/null || echo "openclash feed 未装上（会自动跳过该包）"
 
-    - name: Restore closed-source mtwifi driver
+    - name: Apply SK-D849N CM board overlay
       run: |
+        # cm-overlay/target/ 直接盖到源码树 target/ 上，落成：
+        #   板级 DTS + 设备定义 + modules.mk + base-files（校准热插拔、IRQ/RPS、UCI 默认值）
+        cp -a cm-overlay/target/. openwrt/target/
         cd openwrt
-        # ZWRT master 已退役 MTK 闭源 mtwifi 驱动（kmod-zte-mt7916-mtwifi），
-        # 但它仍在历史 commit b9c57c7ded43 中（当初为 Linux 7.3 做了兼容 patch）。
-        # 从该 commit 恢复整个包目录到源码树，使 make defconfig 能识别 CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi。
-        # 完整 clone 默认带全部历史；若为 shallow 则 fetch 兜底。
-        MTWIFI_COMMIT=b9c57c7ded43
-        if ! git cat-file -e "${MTWIFI_COMMIT}^{commit}" 2>/dev/null; then
-          echo "commit 不在本地历史，尝试 fetch ..."
-          git fetch --unshallow 2>/dev/null || git fetch origin "$MTWIFI_COMMIT"
-        fi
-        git checkout "$MTWIFI_COMMIT" -- package/zte/zte-mt7916-mtwifi package/zte/zte-mtwifi-support
-        echo "=== 恢复的闭源驱动文件 ==="
-        find package/zte/zte-mt7916-mtwifi -type f | sort
-        echo "=== 包元数据自检 ==="
-        grep -E 'PKG_NAME|PKG_VERSION|PKG_SOURCE|CONFLICTS|DEPENDS' package/zte/zte-mt7916-mtwifi/Makefile
-        echo "=== zte-wlan-caldata(提供 zte-mtwifi-support) 是否存在 ==="
-        ls package/zte/zte-wlan-caldata/Makefile
-
-    - name: Patch WEXT symbols for closed-source mtwifi
-      run: |
-        cd openwrt
-        # 失败根因：mt_wifi.ko 引用 iwe_stream_add_event / iwe_stream_add_point。
-        # 这两个符号在 Linux 7.x 里由 net/wireless/wext-compat.c 提供，编译条件
-        # 是 CONFIG_CFG80211_WEXT=y（wext-compat 隶属于 cfg80211）。
-        # 而该包 Makefile 的 KCONFIG 只写了 WEXT_CORE/PROC/SPY/PRIV，漏了
-        # CFG80211 和 CFG80211_WEXT；target 的 config-7.3 又显式
-        # "# CONFIG_CFG80211 is not set"，两处叠加使 modpost 报 undefined symbol。
-        # 这里两处都补上，确保内核真正编译出 wext-compat.o 并导出该符号。
-        MK=package/zte/zte-mt7916-mtwifi/Makefile
-        python3 - "$MK" <<'PY'
-        import sys
-        p = sys.argv[1]
-        s = open(p).read()
-        if 'CONFIG_CFG80211_WEXT' not in s:
-            s = s.replace(
-                "\tCONFIG_WEXT_PRIV=y",
-                "\tCONFIG_WEXT_PRIV=y \\\n\tCONFIG_CFG80211=y \\\n\tCONFIG_CFG80211_WEXT=y",
-                1)
-            open(p, 'w').write(s)
-            print("KCONFIG patched")
-        else:
-            print("KCONFIG already contains CFG80211_WEXT")
-        PY
-
-        KCONF=target/linux/zte/zx279133/config-7.3
-        for opt in CONFIG_CFG80211 CONFIG_CFG80211_WEXT CONFIG_WIRELESS_EXT \
-                   CONFIG_WEXT_CORE CONFIG_WEXT_PROC CONFIG_WEXT_SPY CONFIG_WEXT_PRIV; do
-          if grep -qE "^${opt}=" "$KCONF"; then
-            sed -i "s|^${opt}=.*|${opt}=y|" "$KCONF"
-          elif grep -qE "^# ${opt} is not set" "$KCONF"; then
-            sed -i "s|^# ${opt} is not set|${opt}=y|" "$KCONF"
-          else
-            echo "${opt}=y" >> "$KCONF"
-          fi
+        chmod +x target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-sk-d849n-smp \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
+                 target/linux/zte/zx279133/base-files/etc/hotplug.d/net/30-sk-d849n-rps \
+                 target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata
+        echo "=== overlay 落地自检 ==="
+        for f in \
+          target/linux/zte/image/boards/community/skyworth_sk-d849n-cm.mk \
+          target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts \
+          target/linux/zte/modules.mk \
+          target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata \
+          target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp \
+          target/linux/zte/zx279133/base-files/lib/firmware/mediatek/mt7916_eeprom_default.bin \
+          target/linux/zte/zx279133/base-files/lib/firmware/mediatek/mt7916_rom_patch.bin \
+          target/linux/zte/zx279133/base-files/lib/firmware/mediatek/mt7916_wa.bin \
+          target/linux/zte/zx279133/base-files/lib/firmware/mediatek/mt7916_wm.bin ; do
+          [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
-
-        echo "=== 包 KCONFIG 现状 ==="
-        sed -n '/KCONFIG:=/,/FILES:/p' "$MK"
-        echo "=== target config-7.3 无线相关现状 ==="
-        grep -nE "^CONFIG_(CFG80211|WEXT|WIRELESS_EXT)" "$KCONF"
-
-    - name: Fix D849N partition map to real stock layout
-      run: |
-        cd openwrt
-        # 固件自带 DTS 的分区偏移参照的是另一台样机，与本机 U-Boot printenv mtdparts
-        # （原厂内核挂载日志也一致）对不上：
-        #   自带: parameter tags 3M@0x1d00000 / others 1M@0x1800000
-        #         wlan 4M@0x1900000 / ubi 224M@0x2000000
-        #   实机: parameter tags 4M@0x4800000 / others 6M@0x4200000
-        #         wlan 4M@0x5800000 / ubi 从 0x5C00000 起
-        # 后果：224M ubi 把三块原厂数据区全盖住，zte-pon-calibrate 读不到 BOSA
-        # 光学校准（光口 carrier=0 不同步），zte-wlan-caldata 也提不出 MT7916 EEPROM。
-        DTS=target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cu.dts
-        cp "$DTS" /tmp/d849n.dts.orig
-        python3 - "$DTS" <<'PY'
-        import sys
-        p = sys.argv[1]
-        s = open(p).read()
-        moves = [
-            ('partition@1d00000', 'partition@4800000',
-             '<0x01d00000 0x00300000>', '<0x04800000 0x00400000>', '"parameter tags"'),
-            ('partition@1800000', 'partition@4200000',
-             '<0x01800000 0x00100000>', '<0x04200000 0x00600000>', '"others"'),
-            ('partition@1900000', 'partition@5800000',
-             '<0x01900000 0x00400000>', '<0x05800000 0x00400000>', '"wlan"'),
-            ('partition@2000000', 'partition@5c00000',
-             '<0x02000000 0x0e000000>', '<0x05c00000 0x0a400000>', '"ubi"'),
-        ]
-        for old_node, new_node, old_reg, new_reg, label in moves:
-            if old_reg not in s:
-                sys.exit('FATAL: reg not found for %s: %s' % (label, old_reg))
-            s = s.replace(old_reg, new_reg, 1)
-            if old_node not in s:
-                sys.exit('FATAL: node not found for %s: %s' % (label, old_node))
-            s = s.replace(old_node, new_node, 1)
-
-        # 这三块要留可写口子：刷完后需从原始备份把 others / parameter tags /
-        # wlan 的原厂数据写回去，DTS 标了 read-only 时内核直接拒绝写入。
-        # u-boot 分区的 read-only 保留不动。
-        for label in ('"parameter tags"', '"others"', '"wlan"'):
-            i = s.find('label = ' + label)
-            if i < 0:
-                sys.exit('FATAL: label not found: ' + label)
-            j = s.find('read-only;', i)
-            k = s.find('};', i)
-            if not (0 <= j < k):
-                sys.exit('FATAL: read-only not inside %s block' % label)
-            s = s[:j] + s[j + len('read-only;'):]
-
-        open(p, 'w').write(s)
-        print('partition map patched')
-        PY
-        echo '=== 改后分区表 ==='
-        grep -E 'partition@[0-9a-f]+ \{|label = "|reg = <0x0|read-only' "$DTS"
-        echo '=== 偏移/大小自检：ubi 起点+长度必须等于 0x10000000 ==='
-        python3 - <<'PY'
-        print('0x5c00000 + 0xa400000 =', hex(0x5c00000 + 0xa400000))
-        print('0x4800000 + 0x400000  =', hex(0x4800000 + 0x400000))
-        print('0x5800000 + 0x400000  =', hex(0x5800000 + 0x400000))
-        print('0x4200000 + 0x600000  =', hex(0x4200000 + 0x600000))
-        PY
+        echo "=== 内核侧 PCIe 支持自检（next 自带，缺了无线必然起不来）==="
+        ls -l target/linux/zte/patches-7.3/242-pci-zx279133-pcie.patch \
+              target/linux/zte/patches-7.3/110-pinctrl-zx279133.patch
+        grep -E '^CONFIG_PCIE_ZX279133=|^CONFIG_PCI=' target/linux/zte/zx279133/config-7.3
+        echo "=== 分区表关键项（kernel1 32M@0x2200000 / ubi 96M@0x9c00000）==="
+        grep -nE 'label = "(kernel|ubi|wlan|awifi|kernel0)"|reg = <0x09c00000|reg = <0x02200000' \
+             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts
 
     - name: Load custom configuration
       run: |
-        [ -e files ] && mv files openwrt/files
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
+        [ -e files ] && cp -a files/. openwrt/files/ 2>/dev/null || true
+        [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
 
     - name: Defconfig and verify
       run: |
@@ -219,15 +134,32 @@ jobs:
         sed -i 's/^CONFIG_PACKAGE_dnsmasq=y/# CONFIG_PACKAGE_dnsmasq is not set/' .config
         sed -i 's/^# CONFIG_PACKAGE_dnsmasq-full is not set/CONFIG_PACKAGE_dnsmasq-full=y/' .config
         make defconfig
+
+        # mt7915e 只有两个来源：package/kernel/mt76 的 kmod-mt7915e，
+        # 或 target/linux/zte/modules.mk 里的 kmod-mt7915e-intree。
+        # 两个都选不上就没有无线，直接在这里失败，别浪费两个半小时。
+        if ! grep -q '^CONFIG_PACKAGE_kmod-mt7915e=y' .config; then
+          echo "kmod-mt7915e 未选中，尝试 kmod-mt7915e-intree"
+          if grep -q 'kmod-mt7915e-intree' .config; then
+            sed -i 's/^# CONFIG_PACKAGE_kmod-mt7915e-intree is not set/CONFIG_PACKAGE_kmod-mt7915e-intree=y/' .config
+            make defconfig
+          fi
+        fi
+        grep -qE '^CONFIG_PACKAGE_kmod-(mt7915e|mt7915e-intree)=y' .config \
+          || { echo "FATAL: 没有任何 mt7915e 内核包被选中，固件将没有无线" >&2; exit 1; }
+
         echo "=========== 关键包是否选中 ==========="
-        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wpad-openssl iwinfo kmod-nft-tproxy kmod-nf-tproxy dnsmasq-full jq-full ruby ruby-yaml bash curl unzip luci-app-openclash; do
-          printf "%-28s %s\n" "$p" "$(grep -E "^CONFIG_PACKAGE_$p=" .config || echo 'NOT SET')"
+        for p in kmod-mt7915e kmod-mt7915e-intree kmod-mt76-core wpad-openssl iw iwinfo wifi-scripts \
+                 wireless-regdb kmod-nft-tproxy kmod-nf-tproxy kmod-nft-socket dnsmasq-full \
+                 jq-full ruby ruby-yaml bash curl unzip luci-app-openclash block-mount; do
+          printf "%-30s %s\n" "$p" "$(grep -E "^CONFIG_PACKAGE_$p=" .config || echo 'NOT SET')"
         done
-        echo "=========== 冲突检查：开源驱动 / 重复 caldata 包必须未选中 ==========="
-        grep -E '^CONFIG_PACKAGE_kmod-mt7915e=' .config || echo "kmod-mt7915e NOT SET (OK)"
-        grep -E '^CONFIG_PACKAGE_zte-wlan-caldata=' .config || echo "zte-wlan-caldata NOT SET (OK)"
+        echo "=========== 冲突检查 ==========="
+        grep -E '^CONFIG_PACKAGE_kmod-mt7916-firmware=' .config || echo "kmod-mt7916-firmware NOT SET (OK)"
         echo "=========== 设备 ==========="
         grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE' .config
+        grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d849n-cm=y' .config \
+          || { echo "FATAL: 设备 skyworth_sk-d849n-cm 未被选中" >&2; exit 1; }
 
     # 全量编译一次要两个半小时，其中大部分是重复劳动：
     # 每次 CI 都是全新 runner，OpenWrt 的编译产物与源码包缓存全丢。
@@ -246,7 +178,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: openwrt/dl
-        key: dl-${{ hashFiles('skyworth-sk-d849n.config', '.github/workflows/build-skyworth-sk-d849n.yml') }}
+        key: dl-${{ hashFiles('skyworth-sk-d849n.config', '.github/workflows/build-skyworth-sk-d849n.yml', 'cm-overlay/**') }}
         restore-keys: |
           dl-
 
@@ -265,7 +197,6 @@ jobs:
         # rust 1.96 的 Makefile 硬编码 --set=llvm.download-ci-llvm=true，
         # 会去 ci-artifacts.rust-lang.org 下载对应 commit 的预编译 LLVM(rust-dev)，
         # 该构建产物已被官方清理(404)，导致 host-compile 失败。
-        # 官方建议改为 false（用系统/源码 LLVM 构建）。这里最小改动 patch 之。
         RUST_MK="feeds/packages/lang/rust/Makefile"
         if [ -f "$RUST_MK" ]; then
           sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RUST_MK"
@@ -313,9 +244,21 @@ jobs:
       id: tag
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       run: |
-        echo "release_tag=$(date +"%Y.%m.%d-%H%M")-d849n-mtwifi" >> $GITHUB_OUTPUT
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")-d849n-cm" >> $GITHUB_OUTPUT
         touch "${RELEASE_FILE}"
-        echo "SK-D849N CU (ZX279133) ZWRT 7.x：MT7916 Wi-Fi 6 使用 MTK 闭源 mtwifi 驱动（kmod-zte-mt7916-mtwifi）；内置 kmod-nft-tproxy（TProxy 可用）、dnsmasq-full、jq-full、ruby、bash、curl、unzip，PON 光口直拨。" >> "${RELEASE_FILE}"
+        cat >> "${RELEASE_FILE}" <<'EOF'
+        SK-D849N **CM（移动版）** ZWRT 7.3 固件
+
+        - 无线：主线 mt7915e (mt76)，走 SoC 自带 PCIe（242-pci-zx279133-pcie + pinctrl 110）
+        - 校准：板级 hotplug 从只读 "wlan" 分区抽本机 4K EEPROM；抽不到自动回落内置默认校准
+        - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
+        - 只写 kernel1 (32M@0x2200000) 与 plugin_data UBI (96M@0x9c00000)
+
+        刷写（设备已在跑 ZWRT 时，不用 TTL）：
+        `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
+
+        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.20.1，root 无密码。
+        EOF
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to release
