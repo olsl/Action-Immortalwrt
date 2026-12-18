@@ -311,7 +311,7 @@ jobs:
 
         echo ""
         echo "=== 内核符号覆盖是否真的生效（generic 里这些本来是 not set）==="
-        KCFG=$(ls build_dir/target-*/linux-*/.config 2>/dev/null | head -1)
+        KCFG=$(find build_dir -path '*linux-zte_zx279133/linux-*/.config' 2>/dev/null | head -1)
         echo "kernel config: $KCFG"
         for s in CONFIG_INET_DIAG CONFIG_IP_SET CONFIG_NETFILTER_XT_TARGET_TPROXY \
                  CONFIG_NETFILTER_XT_TARGET_REDIRECT CONFIG_NETFILTER_XT_MATCH_SOCKET \
@@ -331,13 +331,15 @@ jobs:
         echo "manifest: $MANIFEST"
         MISSING=""
         # 闭源无线 + 中继桥接
-        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wireless-tools \
-                 bridge-utils kmod-bridge kmod-br-netfilter kmod-nft-bridge luci-lib-nixio; do
+        # 注：CONFIG_BRIDGE 是内建的，没有 kmod-bridge 包；桥接命令来自 ip-bridge
+        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wireless-tools wpad-openssl \
+                 ip-bridge kmod-br-netfilter kmod-nft-bridge luci-lib-nixio; do
           grep -q "^$p " "$MANIFEST" || MISSING="$MISSING $p"
         done
         # OpenClash: TUN 模式 + Fake-IP 模式依赖
-        for p in kmod-tun kmod-inet-diag dnsmasq-full luci-app-openclash ip-full \
-                 kmod-nft-tproxy kmod-nft-nat kmod-nft-redir kmod-nft-socket \
+        # 注：本树 tun.ko 由 ZTE 的 kmod-npu-tun 提供；nft 侧只有 tproxy/nat/socket，没有 nft-redir
+        for p in kmod-npu-tun kmod-inet-diag dnsmasq-full luci-app-openclash ip-full \
+                 kmod-nft-tproxy kmod-nft-nat kmod-nft-socket kmod-nf-socket \
                  iptables-nft iptables-mod-extra iptables-mod-tproxy iptables-mod-ipopt \
                  iptables-mod-nat-extra iptables-mod-filter iptables-mod-iprange \
                  iptables-mod-conntrack-extra kmod-ipt-ipset ipset \
