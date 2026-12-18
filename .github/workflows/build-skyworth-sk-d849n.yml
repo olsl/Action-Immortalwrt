@@ -94,7 +94,7 @@ jobs:
           echo "commit 不在本地历史，尝试 fetch ..."
           git fetch --unshallow 2>/dev/null || git fetch origin "$MTWIFI_COMMIT"
         fi
-        git checkout "$MTWIFI_COMMIT" -- package/zte/zte-mt7916-mtwifi
+        git checkout "$MTWIFI_COMMIT" -- package/zte/zte-mt7916-mtwifi package/zte/zte-mtwifi-support
         echo "=== 恢复的闭源驱动文件 ==="
         find package/zte/zte-mt7916-mtwifi -type f | sort
         echo "=== 包元数据自检 ==="
@@ -145,6 +145,67 @@ jobs:
         echo "=== target config-7.3 无线相关现状 ==="
         grep -nE "^CONFIG_(CFG80211|WEXT|WIRELESS_EXT)" "$KCONF"
 
+    - name: Fix D849N partition map to real stock layout
+      run: |
+        cd openwrt
+        # 固件自带 DTS 的分区偏移参照的是另一台样机，与本机 U-Boot printenv mtdparts
+        # （原厂内核挂载日志也一致）对不上：
+        #   自带: parameter tags 3M@0x1d00000 / others 1M@0x1800000
+        #         wlan 4M@0x1900000 / ubi 224M@0x2000000
+        #   实机: parameter tags 4M@0x4800000 / others 6M@0x4200000
+        #         wlan 4M@0x5800000 / ubi 从 0x5C00000 起
+        # 后果：224M ubi 把三块原厂数据区全盖住，zte-pon-calibrate 读不到 BOSA
+        # 光学校准（光口 carrier=0 不同步），zte-wlan-caldata 也提不出 MT7916 EEPROM。
+        DTS=target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cu.dts
+        cp "$DTS" /tmp/d849n.dts.orig
+        python3 - "$DTS" <<'PY'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        moves = [
+            ('partition@1d00000', 'partition@4800000',
+             '<0x01d00000 0x00300000>', '<0x04800000 0x00400000>', '"parameter tags"'),
+            ('partition@1800000', 'partition@4200000',
+             '<0x01800000 0x00100000>', '<0x04200000 0x00600000>', '"others"'),
+            ('partition@1900000', 'partition@5800000',
+             '<0x01900000 0x00400000>', '<0x05800000 0x00400000>', '"wlan"'),
+            ('partition@2000000', 'partition@5c00000',
+             '<0x02000000 0x0e000000>', '<0x05c00000 0x0a400000>', '"ubi"'),
+        ]
+        for old_node, new_node, old_reg, new_reg, label in moves:
+            if old_reg not in s:
+                sys.exit('FATAL: reg not found for %s: %s' % (label, old_reg))
+            s = s.replace(old_reg, new_reg, 1)
+            if old_node not in s:
+                sys.exit('FATAL: node not found for %s: %s' % (label, old_node))
+            s = s.replace(old_node, new_node, 1)
+
+        # 这三块要留可写口子：刷完后需从原始备份把 others / parameter tags /
+        # wlan 的原厂数据写回去，DTS 标了 read-only 时内核直接拒绝写入。
+        # u-boot 分区的 read-only 保留不动。
+        for label in ('"parameter tags"', '"others"', '"wlan"'):
+            i = s.find('label = ' + label)
+            if i < 0:
+                sys.exit('FATAL: label not found: ' + label)
+            j = s.find('read-only;', i)
+            k = s.find('};', i)
+            if not (0 <= j < k):
+                sys.exit('FATAL: read-only not inside %s block' % label)
+            s = s[:j] + s[j + len('read-only;'):]
+
+        open(p, 'w').write(s)
+        print('partition map patched')
+        PY
+        echo '=== 改后分区表 ==='
+        grep -E 'partition@[0-9a-f]+ \{|label = "|reg = <0x0|read-only' "$DTS"
+        echo '=== 偏移/大小自检：ubi 起点+长度必须等于 0x10000000 ==='
+        python3 - <<'PY'
+        print('0x5c00000 + 0xa400000 =', hex(0x5c00000 + 0xa400000))
+        print('0x4800000 + 0x400000  =', hex(0x4800000 + 0x400000))
+        print('0x5800000 + 0x400000  =', hex(0x5800000 + 0x400000))
+        print('0x4200000 + 0x600000  =', hex(0x4200000 + 0x600000))
+        PY
+
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
@@ -159,11 +220,12 @@ jobs:
         sed -i 's/^# CONFIG_PACKAGE_dnsmasq-full is not set/CONFIG_PACKAGE_dnsmasq-full=y/' .config
         make defconfig
         echo "=========== 关键包是否选中 ==========="
-        for p in kmod-zte-mt7916-mtwifi zte-wlan-caldata kmod-nft-tproxy kmod-nf-tproxy dnsmasq-full jq-full ruby ruby-yaml bash curl unzip luci-app-openclash; do
+        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wpad-openssl iwinfo kmod-nft-tproxy kmod-nf-tproxy dnsmasq-full jq-full ruby ruby-yaml bash curl unzip luci-app-openclash; do
           printf "%-28s %s\n" "$p" "$(grep -E "^CONFIG_PACKAGE_$p=" .config || echo 'NOT SET')"
         done
-        echo "=========== 开源 mt76 必须为未选中(与闭源互斥) ==========="
+        echo "=========== 冲突检查：开源驱动 / 重复 caldata 包必须未选中 ==========="
         grep -E '^CONFIG_PACKAGE_kmod-mt7915e=' .config || echo "kmod-mt7915e NOT SET (OK)"
+        grep -E '^CONFIG_PACKAGE_zte-wlan-caldata=' .config || echo "zte-wlan-caldata NOT SET (OK)"
         echo "=========== 设备 ==========="
         grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE' .config
 
