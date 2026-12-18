@@ -1,0 +1,51 @@
+#!/bin/sh /etc/rc.common
+# MT7916 闭源 mtwifi 自举：生成 /etc/config/wireless 并拉起 ra0/rax0。
+# 闭源驱动不走 netifd（镜像里也没有 /lib/netifd/wireless/），
+# 无线完全靠 /sbin/wifi（MTK 的 wifi_jedi）+ /lib/wifi/mtwifi.lua 手动拉起。
+START=95
+STOP=05
+
+WIFI_UCI=/etc/config/wireless
+
+wait_for_radio() {
+	# 驱动由 hotplug 触发加载，ra0 出现才算射频就绪；
+	# l1profile.dat 是 preinit(81_zte_mtwifi_caldata) 从 wlan 分区提取 EEPROM 后生成的，
+	# 因此这里要等它出现，而不是盲等固定秒数。
+	local i=0
+	while [ $i -lt 60 ]; do
+		[ -f /etc/wireless/l1profile.dat ] && [ -e /sys/class/net/ra0 ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -e /sys/class/net/ra0 ]
+}
+
+detect_config() {
+	# 只有在还没有无线配置时才自动生成，绝不覆盖用户已改过的配置
+	[ -s "$WIFI_UCI" ] && return 0
+	wait_for_radio || {
+		logger -t mtwifi-bootstrap "radio not ready (no ra0 / no l1profile), skip detect"
+		return 1
+	}
+	/sbin/wifi detect > "$WIFI_UCI" 2>/dev/null
+	[ -s "$WIFI_UCI" ] || { rm -f "$WIFI_UCI"; return 1; }
+	logger -t mtwifi-bootstrap "generated $WIFI_UCI"
+	return 0
+}
+
+boot() {
+	detect_config
+	start
+}
+
+start() {
+	[ -x /sbin/wifi ] || return 0
+	[ -s "$WIFI_UCI" ] || return 0
+	wait_for_radio || return 0
+	/sbin/wifi up 2>/dev/null
+	logger -t mtwifi-bootstrap "wifi up issued"
+}
+
+stop() {
+	[ -x /sbin/wifi ] && /sbin/wifi down 2>/dev/null
+}
