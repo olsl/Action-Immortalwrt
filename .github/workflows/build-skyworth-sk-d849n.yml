@@ -183,6 +183,18 @@ jobs:
         grep -nE 'label = "(kernel|ubi|wlan|awifi|kernel0)"|reg = <0x09c00000|reg = <0x02200000' \
              target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts
 
+        # 关键：feeds install 那一步已经生成过 tmp/.config-target.in，里面没有新设备。
+        # 新加的 .mk 不会被当作依赖触发重扫，所以 defconfig 会静默掉回默认设备 sr1010。
+        # 必须手动清掉元数据缓存并重建，否则设备永远选不中。
+        echo "=== 清掉 target/package 元数据缓存并重建 ==="
+        rm -f tmp/.config-target.in tmp/.config-package.in tmp/.targetinfo tmp/.packagedeps tmp/.packagesubdirs
+        rm -rf tmp/info
+        make prepare-tmpinfo 2>&1 | tail -5
+        echo "=== 新设备是否进了元数据 ==="
+        grep -n 'DEVICE_skyworth_sk-d849n-cm' tmp/.config-target.in \
+          && echo "OK   设备 skyworth_sk-d849n-cm 已在元数据里" \
+          || { echo "FATAL: 新设备没进 .config-target.in，defconfig 必然掉回 sr1010" >&2; exit 1; }
+
     - name: Load custom configuration
       run: |
         if [ -d files ]; then
