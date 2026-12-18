@@ -174,6 +174,7 @@ jobs:
           target/linux/zte/image/boards/community/skyworth_sk-d849n-cm.mk \
           target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts \
           target/linux/zte/modules.mk \
+          target/linux/zte/config-7.3 \
           target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp \
           target/linux/zte/zx279133/base-files/lib/firmware/mediatek/mt7916_eeprom_default.bin ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
@@ -295,6 +296,50 @@ jobs:
         find build_dir -name 'mt_wifi*.ko' -o -name 'mtk_wifi*.ko' 2>/dev/null | head -20
         grep -E 'mt_wifi|mt7916-mtwifi|zte-mtwifi' bin/targets/*/*/*.manifest || echo "manifest 里没有 mtwifi（异常）"
         grep -E 'mt7915e|mt76' bin/targets/*/*/*.manifest && echo "警告: manifest 里出现了开源 mt76 栈" || echo "开源 mt76 栈未出现 (OK)"
+
+        echo ""
+        echo "=== 内核符号覆盖是否真的生效（generic 里这些本来是 not set）==="
+        KCFG=$(ls build_dir/target-*/linux-*/.config 2>/dev/null | head -1)
+        echo "kernel config: $KCFG"
+        for s in CONFIG_INET_DIAG CONFIG_IP_SET CONFIG_NETFILTER_XT_TARGET_TPROXY \
+                 CONFIG_NETFILTER_XT_TARGET_REDIRECT CONFIG_NETFILTER_XT_MATCH_SOCKET \
+                 CONFIG_NETFILTER_XT_MATCH_IPRANGE CONFIG_BRIDGE_NETFILTER CONFIG_TCP_CONG_BBR CONFIG_TUN; do
+          v=$(grep -E "^$s=" "$KCFG" 2>/dev/null | tail -1)
+          echo "  ${v:-$s 未生效(仍是 not set)}"
+        done
+        echo "--- 关键 .ko 是否真的编出来 ---"
+        for ko in xt_TPROXY xt_REDIRECT xt_iprange xt_socket ip_set inet_diag br_netfilter tcp_bbr tun; do
+          hit=$(find build_dir -name "${ko}.ko" 2>/dev/null | head -1)
+          echo "  ${hit:-$ko.ko 没编到}"
+        done
+
+        echo ""
+        echo "=== 运行时关键包硬校验（缺一个就让构建失败，不产出残废固件）==="
+        MANIFEST=$(ls bin/targets/*/*/*.manifest | head -1)
+        echo "manifest: $MANIFEST"
+        MISSING=""
+        # 闭源无线 + 中继桥接
+        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wireless-tools \
+                 bridge-utils kmod-bridge kmod-br-netfilter kmod-nft-bridge luci-lib-nixio; do
+          grep -q "^$p " "$MANIFEST" || MISSING="$MISSING $p"
+        done
+        # OpenClash: TUN 模式 + Fake-IP 模式依赖
+        for p in kmod-tun kmod-inet-diag dnsmasq-full luci-app-openclash ip-full \
+                 kmod-nft-tproxy kmod-nft-nat kmod-nft-redir kmod-nft-socket \
+                 iptables-nft iptables-mod-extra iptables-mod-tproxy iptables-mod-ipopt \
+                 iptables-mod-nat-extra iptables-mod-filter iptables-mod-iprange \
+                 iptables-mod-conntrack-extra kmod-ipt-ipset ipset \
+                 curl bash jq-full ruby ruby-yaml unzip; do
+          grep -q "^$p " "$MANIFEST" || MISSING="$MISSING $p"
+        done
+
+        if [ -n "$MISSING" ]; then
+          echo "::error::固件缺少关键运行包:$MISSING"
+          echo "缺少的包清单:$MISSING"
+          echo "--- 这些包没进镜像, 说明依赖或内核符号不满足, 必须修正后再刷机 ---"
+          exit 1
+        fi
+        echo "全部关键包已进镜像 (OK)"
 
     - name: Check space usage
       if: (!cancelled())

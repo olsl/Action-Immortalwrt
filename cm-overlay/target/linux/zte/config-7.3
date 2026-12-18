@@ -1,0 +1,60 @@
+#
+# SK-D849N CM — 内核符号覆盖
+#
+# 背景：上游 generic/config-7.3 把这些全部显式关掉了：
+#   # CONFIG_INET_DIAG is not set
+#   # CONFIG_IP_SET is not set
+#   # CONFIG_NETFILTER_XT_TARGET_TPROXY is not set
+#   # CONFIG_NETFILTER_XT_TARGET_REDIRECT is not set
+#   # CONFIG_NETFILTER_XT_MATCH_SOCKET is not set
+#   # CONFIG_NETFILTER_XT_MATCH_IPRANGE is not set
+#   # CONFIG_BRIDGE_NETFILTER is not set
+#   # CONFIG_TCP_CONG_BBR is not set
+#
+# 结果就是：.config 里写 CONFIG_PACKAGE_kmod-tun/iptables-mod-tproxy/ipset...=y
+# 全部被静默丢弃，固件里根本编不出这些 .ko。OpenClash 的 Fake-IP / TUN /
+# Redir-Host 三种模式因此都起不来，中继桥接也没有 br_netfilter。
+#
+# 这个文件会以 target/linux/zte/config-7.3 的身份覆盖进源码树，
+# 在 generic 之后参与合并，所以同名符号以后者为准，能盖掉那些 not set。
+#
+
+# ---- OpenClash TUN 模式：按进程分流 / ss -p 需要 ----
+CONFIG_INET_DIAG=m
+CONFIG_INET_TCP_DIAG=m
+CONFIG_INET_UDP_DIAG=m
+CONFIG_INET_RAW_DIAG=m
+CONFIG_INET_DIAG_DESTROY=y
+
+# ---- OpenClash Fake-IP / Redir-Host 模式：ipset + nftset ----
+CONFIG_IP_SET=m
+CONFIG_IP_SET_MAX=256
+CONFIG_IP_SET_BITMAP_IP=m
+CONFIG_IP_SET_BITMAP_IPMAC=m
+CONFIG_IP_SET_BITMAP_PORT=m
+CONFIG_IP_SET_HASH_IP=m
+CONFIG_IP_SET_HASH_IPMARK=m
+CONFIG_IP_SET_HASH_IPPORT=m
+CONFIG_IP_SET_HASH_IPPORTIP=m
+CONFIG_IP_SET_HASH_IPPORTNET=m
+CONFIG_IP_SET_HASH_MAC=m
+CONFIG_IP_SET_HASH_NET=m
+CONFIG_IP_SET_HASH_NETIFACE=m
+CONFIG_IP_SET_HASH_NETNET=m
+CONFIG_IP_SET_HASH_NETPORT=m
+CONFIG_IP_SET_HASH_NETPORTNET=m
+CONFIG_IP_SET_LIST_SET=m
+CONFIG_NETFILTER_XT_SET=m
+
+# ---- iptables 侧 TProxy / REDIRECT（兼容老式 TProxy 与 Redir 模式）----
+CONFIG_NETFILTER_XT_TARGET_TPROXY=m
+CONFIG_NETFILTER_XT_TARGET_REDIRECT=m
+CONFIG_NETFILTER_XT_TARGET_NETMAP=m
+CONFIG_NETFILTER_XT_MATCH_SOCKET=m
+CONFIG_NETFILTER_XT_MATCH_IPRANGE=m
+
+# ---- 桥接过滤：中继 apcli 桥进 br-lan 后 fw4 的 bridge family 要用 ----
+CONFIG_BRIDGE_NETFILTER=m
+
+# ---- BBR 拥塞控制 ----
+CONFIG_TCP_CONG_BBR=m
