@@ -170,7 +170,8 @@ function mtwifi_up(devname)
                     return
                 end
             end
-            add_vif_into_lan(dev.main_ifname)
+            -- [sk-d849n] 不自动把无线接口桥进 br-lan，中继/桥接由用户手工配置
+            -- add_vif_into_lan(dev.main_ifname)
         else
             -- for non-dbdc mode,
             -- we have to bring up main_ifname first, main_ifname will create all other vifs.
@@ -181,7 +182,8 @@ function mtwifi_up(devname)
                 end
                 nixio.syslog("info", "mtwifi_up: ifconfig "..dev.main_ifname.." up")
                 os.execute("ifconfig "..dev.main_ifname.." up")
-                add_vif_into_lan(dev.main_ifname)
+                -- [sk-d849n] 不自动把无线接口桥进 br-lan，中继/桥接由用户手工配置
+                -- add_vif_into_lan(dev.main_ifname)
             else
                 nixio.syslog("err", "mtwifi_up: main_ifname "..dev.main_ifname.." missing, quit!")
                 return
@@ -203,7 +205,8 @@ function mtwifi_up(devname)
 
             if vif ~= dev.main_ifname and (string.match(vif, esc(dev.ext_ifname).."[0-9]+")) then
                 -- add ra1..rax1 to br-lan
-                add_vif_into_lan(vif)
+                -- [sk-d849n] 不自动把无线接口桥进 br-lan，中继/桥接由用户手工配置
+                -- add_vif_into_lan(vif)
             end
 
             if string.match(vif, esc(dev.apcli_ifname).."[0-9]+") and
