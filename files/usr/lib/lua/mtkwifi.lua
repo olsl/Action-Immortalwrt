@@ -553,7 +553,7 @@ function mtkwifi.search_dev_and_profile_l1()
 end
 
 function mtkwifi.search_dev_and_profile()
-    return mtkwifi.search_dev_and_profile_l1() or mtkwifi.search_dev_and_profile_orig()
+    local __r = mtkwifi.search_dev_and_profile_l1() or mtkwifi.search_dev_and_profile_orig(); if __r then local __e = {} for k, v in pairs(__r) do local __a = string.gsub(k, "%.", "_") if __r[__a] == nil then __e[__a] = v end end for k, v in pairs(__e) do __r[k] = v end end; return __r
 end
 
 function mtkwifi.__setup_vifs(cfgs, devname, mainidx, subidx)
@@ -645,8 +645,10 @@ function mtkwifi.__setup_apcli(cfgs, devname, mainidx, subidx)
 
     local apcli = {}
     local dev_idx = string.match(devname, "(%w+)")
-    local apcli_prefix = l1dat and l1dat[dridx][devname].apcli_ifname or
-                         dbdc_apcli_prefix[mainidx][subidx]
+    local l1dev = l1dat and dridx and l1dat[dridx] and l1dat[dridx][devname]
+    local fb_apcli = dbdc_apcli_prefix[mainidx] and dbdc_apcli_prefix[mainidx][subidx]
+    local apcli_prefix = (l1dev and l1dev.apcli_ifname) or fb_apcli
+    if not apcli_prefix then return end
 
     local apcli_name = apcli_prefix.."0"
 
@@ -920,8 +922,10 @@ function mtkwifi.restart_8021x(devname, devices)
 
     local devs = devices or mtkwifi.get_all_devs()
     local dev = devs[devname]
-    local main_ifname = l1dat and l1dat[dridx][devname].main_ifname or dbdc_prefix[mainidx][subidx].."0"
-    local prefix = l1dat and l1dat[dridx][devname].ext_ifname or dbdc_prefix[mainidx][subidx]
+    local l1dev = l1dat and dridx and l1dat[dridx] and l1dat[dridx][devname]
+    local cdev = devs[devname]
+    local main_ifname = (l1dev and l1dev.main_ifname) or (cdev and cdev.main_ifname) or "ra0"
+    local prefix = (l1dev and l1dev.ext_ifname) or (cdev and cdev.ext_ifname) or "ra"
 
     local ps_cmd = "ps | grep -v grep | grep rt2860apd | grep "..main_ifname.." | awk '{print $1}'"
     local pid_cmd = "cat /var/run/rt2860apd_"..devs[devname].vifs[1].vifname..".pid"

@@ -18,6 +18,9 @@ define Device/skyworth_sk-d849n-cm
   DEVICE_VENDOR := Skyworth
   DEVICE_MODEL := SK-D849N CM
   DEVICE_DTS := zx279133-skyworth-d849n-cm
+  # sysupgrade tar 目录名必须等于运行时 board_name("skyworth,sk-d849n" 逗号换下划线)，
+  # 否则 nand_do_platform_check 报 invalid sysupgrade file
+  BOARD_NAME := skyworth_sk-d849n
   KERNEL_SIZE := 32768k
   DEVICE_PACKAGES += \
 	wpad-openssl iwinfo wireless-tools luci-mod-network \
