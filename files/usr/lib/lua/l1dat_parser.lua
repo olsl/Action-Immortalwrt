@@ -148,7 +148,7 @@ function l1dat_parser.load_l1_profile(path)
                            end
                      end
                  })
-    --local nixio = require("nixio")
+    local nixio = require("nixio")
     local chipset_num = {}
     local dir = io.popen("ls /etc/wireless/")
     if not dir then return end
@@ -167,9 +167,9 @@ function l1dat_parser.load_l1_profile(path)
                 k1, k2 = string.match(k, "INDEX(%d+)_(.+)")
                 if k1 then
                     k1 = tonumber(k1) + 1
-                    --if devs[k1][k2] then
-                    --    nixio.syslog("warning", "skip repeated key"..line)
-                    --end
+                    if devs[k1][k2] then
+                        nixio.syslog("warning", "skip repeated key"..line)
+                    end
                     devs[k1][k2] = v or ""
                 else
                     k1 = string.match(k, "INDEX(%d+)")
@@ -220,7 +220,13 @@ function l1dat_parser.load_l1_profile(path)
                        or k == "mainidx" then
                         devs[ridx][dbdc_if[i]][k] = v
                     else
-                        devs[ridx][dbdc_if[i]][k] = l1dat_parser.token_get(v, i, "")
+                        -- SK-D849N/MT7916: driver applies profile_path tokens in reverse order
+                        -- relative to main_ifname tokens; mirror that when building ridx.
+                        if k == "profile_path" then
+                            devs[ridx][dbdc_if[i]][k] = l1dat_parser.token_get(v, band_num + 1 - i, "")
+                        else
+                            devs[ridx][dbdc_if[i]][k] = l1dat_parser.token_get(v, i, "")
+                        end
                     end
                 end
                 devname = dev.INDEX.."_"..dev.mainidx.."_"..devs[ridx][dbdc_if[i]]["subidx"]

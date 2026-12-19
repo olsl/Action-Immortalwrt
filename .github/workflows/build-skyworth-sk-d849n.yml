@@ -206,51 +206,129 @@ jobs:
           mkdir -p openwrt/files
           cp -a files/. openwrt/files/
         fi
-        # 执行位兜底：git 里若是 644，镜像里 /sbin/wifi 会 Permission denied，无线永远起不来
+        # 执行位兜底：git 里若丢了 +x，镜像里脚本会 Permission denied
         chmod +x openwrt/files/sbin/wifi \
-                 openwrt/files/etc/init.d/mtwifi-bootstrap \
+                 openwrt/files/sbin/mtwifi_cfg \
+                 openwrt/files/sbin/l1util \
+                 openwrt/files/usr/bin/iwinfo \
+                 openwrt/files/usr/bin/kvcedit \
+                 openwrt/files/lib/wifi/mtwifi.sh \
+                 openwrt/files/lib/netifd/netifd-wireless.sh \
+                 openwrt/files/lib/netifd/wireless/mtwifi.sh \
+                 openwrt/files/lib/netifd/wireless/mac80211.sh \
+                 openwrt/files/lib/netifd/hostapd.sh \
                  openwrt/files/lib/preinit/81_zte_mtwifi_caldata \
-                 openwrt/files/usr/sbin/sk-d849n-sync-dat 2>/dev/null || true
-        find openwrt/files -type f -path '*/uci-defaults/*' -exec chmod +x {} \; 2>/dev/null || true
-        ls -l openwrt/files/sbin/wifi openwrt/files/etc/init.d/mtwifi-bootstrap openwrt/files/lib/preinit/81_zte_mtwifi_caldata
+                 openwrt/files/etc/hotplug.d/net/10-mtwifi-detect \
+                 openwrt/files/etc/hotplug.d/ieee80211/10-wifi-detect \
+                 openwrt/files/etc/hotplug.d/ieee80211/11-ath12k-trigger \
+                 openwrt/files/etc/rc.button/wps \
+                 openwrt/files/etc/rc.wps/40-wps_ap \
+                 openwrt/files/etc/rc.wps/50-wps_sta 2>/dev/null || true
         [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
-        echo "=== 自定义文件落地自检（闭源 mtwifi 的用户态一件都不能少）==="
+
+        echo "=== 方案甲（mtwifi-cfg 整套移植）文件落地自检 ==="
         cd openwrt
         for f in \
+          files/sbin/wifi \
+          files/sbin/mtwifi_cfg \
+          files/sbin/l1util \
+          files/lib/netifd/netifd-wireless.sh \
+          files/lib/netifd/wireless.uc \
+          files/lib/netifd/wireless-device.uc \
+          files/lib/netifd/wireless/mtwifi.sh \
+          files/lib/netifd/wireless/mac80211.sh \
+          files/lib/netifd/hostapd.sh \
+          files/lib/wifi/mtwifi.sh \
+          files/lib/wifi/mac80211.uc \
+          files/usr/share/ucode/wifi/ap.uc \
+          files/usr/share/ucode/wifi/common.uc \
+          files/usr/share/ucode/wifi/hostapd.uc \
+          files/usr/share/ucode/wifi/iface.uc \
+          files/usr/share/ucode/wifi/netifd.uc \
+          files/usr/share/ucode/wifi/supplicant.uc \
+          files/usr/share/ucode/wifi/utils.uc \
+          files/usr/share/ucode/wifi/validate.uc \
+          files/usr/share/ucode/iwinfo.uc \
+          files/usr/share/hostap/wifi-detect.uc \
+          files/usr/share/hostap/common.uc \
+          files/usr/share/hostap/wdev.uc \
+          files/usr/share/wifi_devices.json \
+          files/usr/share/schema/wireless.wifi-device.json \
+          files/usr/share/schema/wireless.wifi-iface.json \
+          files/usr/lib/lua/l1dat_parser.lua \
+          files/usr/lib/lua/mtwifi_defs.lua \
+          files/usr/lib/lua/mtwifi_utils.lua \
+          files/usr/lib/lua/inspect.lua \
+          files/usr/lib/lua/cjson.so \
+          files/usr/lib/lua/datconf.so \
+          files/usr/bin/iwinfo \
+          files/usr/bin/kvcedit \
+          files/lib/libkvcutil.so.1.0.0.0 \
           files/lib/preinit/81_zte_mtwifi_caldata \
           files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin \
-          files/lib/wifi/mtwifi.lua \
-          files/sbin/wifi \
-          files/usr/lib/lua/mtkwifi.lua \
-          files/usr/lib/lua/l1dat_parser.lua \
-          files/etc/init.d/mtwifi-bootstrap \
+          files/etc/wireless/mt7916/DBDC_card0.dat \
           files/etc/wireless/mt7916/mt7916-sku.dat \
+          files/etc/wireless/mt7916/mt7916-sku-bf.dat \
           files/etc/wireless/mt7916/mt7916.dbdc.b0.dat \
           files/etc/wireless/mt7916/mt7916.dbdc.b1.dat \
-          files/usr/sbin/sk-d849n-sync-dat \
-          files/usr/share/rpcd/ucode/netifd-wireless-compat ; do
+          files/etc/wireless/l1profile.dat \
+          files/etc/config/wireless \
+          files/etc/config/network \
+          files/etc/config/dhcp \
+          files/www/luci-static/resources/network.js \
+          files/www/luci-static/resources/view/network/wireless.js ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
-        # LuCI 25.12 无线页依赖 network.wireless ubus 对象；闭源 mtwifi 无
-        # /lib/netifd/wireless/，netifd 不注册该对象 -> 无线页显示"不可用"。
-        # 该 ucode 插件在 /usr/share/rpcd/ucode/ 提供只读 network.wireless.status。
-        mkdir -p openwrt/files/usr/share/rpcd/ucode
-        grep -q "'network.wireless'" files/usr/share/rpcd/ucode/netifd-wireless-compat \
-          || { echo "FATAL: compat 插件未注册 network.wireless" >&2; exit 1; }
-        echo "OK   network.wireless ubus 兼容插件已落地"
+
+        # 旧路线残留不能混进来（否则会覆盖/顶掉新栈）
+        for old in \
+          files/usr/share/rpcd/ucode/netifd-wireless-compat \
+          files/etc/init.d/mtwifi-bootstrap \
+          files/sbin/wifi.old \
+          files/usr/sbin/sk-d849n-sync-dat \
+          files/lib/wifi/mtwifi.lua ; do
+          [ ! -e "$old" ] || { echo "FATAL: 旧路线文件仍在 files/ 里: $old" >&2; exit 1; }
+        done
+
+        # /sbin/wifi 必须是新栈（ubus network.wireless），不是 ZWRT 旧 Lua
+        grep -q 'network.wireless' files/sbin/wifi \
+          || { echo "FATAL: files/sbin/wifi 不是 netifd 无线版" >&2; exit 1; }
+        # mtwifi_cfg 关键补丁：htmode nil 兜底 / twt 空值 / MuMIMO / isolate
+        grep -q '_htmode = cfg.config.htmode or' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 htmode nil 兜底" >&2; exit 1; }
+        grep -q 'TWTSupport = 0' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 twt 空值兜底" >&2; exit 1; }
+        grep -q 'MuMimoDlEnable' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 MuMIMO 同步" >&2; exit 1; }
+        # LuCI：mtwifi 专属分支 + 标题/速率修正 + 加入网络直接走 lan
+        grep -q "hwtype=='mtwifi'" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 mtwifi 分支" >&2; exit 1; }
+        grep -q "MediaTek MT7916" files/www/luci-static/resources/network.js \
+          || { echo "FATAL: network.js 缺 mtwifi 标题修正" >&2; exit 1; }
+        grep -q "'mtwifi')?'lan'" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 mtwifi 加入网络直连 lan 补丁" >&2; exit 1; }
+
         # 闭源 mtwifi 按 l1profile 的 0xA0000 读 EEPROM，尺寸不对会整体放弃加载
         e=$(stat -c%s files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin)
         [ "$e" = "655360" ] || { echo "FATAL: 内置 EEPROM 尺寸 $e != 655360" >&2; exit 1; }
         head -c 2 files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin | od -An -tx1 | grep -q '16 79' \
           || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
         echo "OK   EEPROM 尺寸与魔数校验通过"
-        # 加密链路：dat 同步脚本必须可执行，且 mtwifi_up 里真的调了它（否则 LuCI 改密码永远不生效）
-        [ -x files/usr/sbin/sk-d849n-sync-dat ] || { echo "FATAL: sk-d849n-sync-dat 没有执行位" >&2; exit 1; }
-        grep -q "sk-d849n-sync-dat --apply" files/lib/wifi/mtwifi.lua \
-          || { echo "FATAL: mtwifi.lua 里没有挂 sync-dat --apply" >&2; exit 1; }
-        grep -q "sk-d849n-sync-dat" files/lib/wifi/mtwifi.lua \
-          || { echo "FATAL: mtwifi.lua 里没有挂 sync-dat" >&2; exit 1; }
-        echo "OK   加密同步链路已挂接"
+
+        # 默认配置：双频 DBDC + 5G STA 中继（apcli0 通过 network lan 由 netifd 桥入 br-lan）
+        grep -q "config wifi-device 'MT7916_1_1'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 MT7916_1_1" >&2; exit 1; }
+        grep -q "config wifi-device 'MT7916_1_2'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 MT7916_1_2" >&2; exit 1; }
+        grep -q "config wifi-iface 'wifinet2'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 STA 中继 wifinet2" >&2; exit 1; }
+        grep -q "option network 'lan'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 network lan 绑定" >&2; exit 1; }
+        grep -q "list ipaddr '192.168.6.3'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺上游同网段 192.168.6.3" >&2; exit 1; }
+        grep -q "option ignore '1'" files/etc/config/dhcp \
+          || { echo "FATAL: 默认 dhcp 缺 lan ignore（应由上游发地址）" >&2; exit 1; }
+        echo "OK   方案甲文件与默认配置自检通过"
 
     - name: Defconfig and verify
       run: |
@@ -262,13 +340,19 @@ jobs:
         make defconfig
 
         echo "=========== 闭源无线链路是否齐全 ==========="
-        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wpad-openssl wireless-tools iwinfo luci-mod-network; do
+        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wpad-openssl wireless-tools iwinfo luci-mod-network ucode libucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-uloop ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-math ucode-mod-log; do
           printf "%-32s %s\n" "$p" "$(grep -E "^CONFIG_PACKAGE_$p=" .config || echo 'NOT SET')"
         done
         grep -q '^CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi=y' .config \
           || { echo "FATAL: 闭源 mtwifi 驱动未被选中" >&2; exit 1; }
         grep -q '^CONFIG_PACKAGE_zte-mtwifi-support=y' .config \
           || { echo "FATAL: zte-mtwifi-support（校准/preinit）未被选中" >&2; exit 1; }
+        # 方案甲：netifd 无线脚本（/lib/netifd/wireless.uc、wifi/*.uc）跑在 ucode 上
+        grep -q '^CONFIG_PACKAGE_ucode=y' .config \
+          || { echo "FATAL: ucode 未被选中（netifd 无线脚本依赖）" >&2; exit 1; }
+        for m in ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-uloop; do
+          grep -q "^CONFIG_PACKAGE_$m=y" .config || echo "WARN: $m 未显式选中（查看是否由默认/依赖带入）"
+        done
 
         echo "=========== 冲突检查：开源驱动必须未选中 ==========="
         grep -E '^CONFIG_PACKAGE_kmod-mt7915e=' .config && { echo "FATAL: 误选了开源 mt7915e" >&2; exit 1; } || echo "kmod-mt7915e NOT SET (OK)"
@@ -382,7 +466,7 @@ jobs:
         # 闭源无线 + 中继桥接
         # 注：CONFIG_BRIDGE 是内建的，没有 kmod-bridge 包；桥接命令来自 ip-bridge
         for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wireless-tools wpad-openssl \
-                 ip-bridge kmod-br-netfilter kmod-nft-bridge luci-lib-nixio; do
+                 ip-bridge kmod-br-netfilter kmod-nft-bridge luci-lib-nixio ucode libucode; do
           grep -q "^$p " "$MANIFEST" || MISSING="$MISSING $p"
         done
         # OpenClash: TUN 模式 + Fake-IP 模式依赖
@@ -441,6 +525,11 @@ jobs:
         SK-D849N **CM（移动版）** ZWRT 7.3 固件 —— **MTK 闭源 mtwifi 驱动**
 
         - 无线：kmod-zte-mt7916-mtwifi（MTK 闭源），网卡走 SoC 自带 PCIe（242-pci-zx279133-pcie + pinctrl 110）
+        - 无线用户态（方案甲）：整套移植自 6.2（KST-WF3000A / ImmortalWrt 24.10）的 mtwifi-cfg 栈：
+          netifd 无线框架（/lib/netifd/wireless.uc + /lib/netifd/wireless/mtwifi.sh）、/sbin/mtwifi_cfg、/sbin/l1util、
+          wifi-scripts ucode（/usr/share/ucode/wifi/*）、hostap/wifi-detect、25.12 LuCI mtwifi 专属字段与标题/速率修正
+        - 双频 DBDC：MT7916_1_1=rax0(2.4G) / MT7916_1_2=ra0(5G)；默认含 5G STA 中继（YH_5G → apcli0 → br-lan），
+          中继模式 br-lan=192.168.6.3（保留 192.168.20.1/24 管理地址），DHCP 由上游下发
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
         - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
