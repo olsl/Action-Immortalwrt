@@ -1,0 +1,18 @@
+--- a/net/wireless/Kconfig
++++ b/net/wireless/Kconfig
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config WIRELESS_EXT
+ 	bool
++	default y
+ 
+ config WEXT_CORE
+ 	def_bool y
+@@ -13,6 +14,7 @@
+ 
+ config WEXT_PRIV
+ 	bool
++	default y
+ 
+ config CFG80211
+ 	tristate "cfg80211 - wireless configuration API"

@@ -137,9 +137,13 @@ jobs:
             print("KCONFIG already contains CFG80211_WEXT")
         PY
 
+        # 注意：CONFIG_WIRELESS_EXT / CONFIG_WEXT_* 在 Linux 7.x 里都是没有 prompt 的
+        # 隐藏 bool，往 config-7.3 里写 =y 会被 olddefconfig 直接丢掉；真正可配置的
+        # 只有 CONFIG_CFG80211 / CONFIG_CFG80211_WEXT。legacy WEXT 靠 overlay 里的
+        # 内核补丁 cm-overlay/target/linux/zte/patches-7.3/999-sk-enable-legacy-wext.patch
+        # 给 WIRELESS_EXT / WEXT_PRIV 加 default y 打开（见下一步 overlay 自检）。
         KCONF=target/linux/zte/zx279133/config-7.3
-        for opt in CONFIG_CFG80211 CONFIG_CFG80211_WEXT CONFIG_WIRELESS_EXT \
-                   CONFIG_WEXT_CORE CONFIG_WEXT_PROC CONFIG_WEXT_SPY CONFIG_WEXT_PRIV; do
+        for opt in CONFIG_CFG80211 CONFIG_CFG80211_WEXT; do
           if grep -qE "^${opt}=" "$KCONF"; then
             sed -i "s|^${opt}=.*|${opt}=y|" "$KCONF"
           elif grep -qE "^# ${opt} is not set" "$KCONF"; then
@@ -176,6 +180,7 @@ jobs:
           target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts \
           target/linux/zte/modules.mk \
           target/linux/zte/config-7.3 \
+          target/linux/zte/patches-7.3/999-sk-enable-legacy-wext.patch \
           target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
@@ -331,6 +336,21 @@ jobs:
           v=$(grep -E "^$s=" "$KCFG" 2>/dev/null | tail -1)
           echo "  ${v:-$s 未生效(仍是 not set)}"
         done
+        echo "--- legacy WEXT 是否真的进了内核（iwinfo / iwpriv / LuCI 全靠它）---"
+        # Linux 7.x 把 WIRELESS_EXT / WEXT_PRIV 做成了无 prompt 的隐藏符号，
+        # 默认恒为 n：net_device 没有 wireless_handlers 字段，闭源 mt_wifi 无法注册
+        # iw_handler 表，于是 iwconfig 报 no wireless extensions、iwpriv 报
+        # no private ioctls、/proc/net/wireless 只有表头、LuCI 显示"设备未激活"。
+        for s in CONFIG_WIRELESS_EXT CONFIG_WEXT_CORE CONFIG_WEXT_PROC CONFIG_WEXT_PRIV; do
+          v=$(grep -E "^$s=" "$KCFG" 2>/dev/null | tail -1)
+          case "$v" in
+            "$s=y") echo "  $v" ;;
+            *) echo "  FATAL: $s 没生效（实际 '$v'），WEXT 仍是死的，固件不产出" >&2
+               exit 1 ;;
+          esac
+        done
+        echo "  legacy WEXT 开关全部 y (OK)"
+
         echo "--- 关键 .ko 是否真的编出来 ---"
         for ko in xt_TPROXY xt_REDIRECT xt_iprange xt_socket ip_set inet_diag br_netfilter tcp_bbr tun; do
           hit=$(find build_dir -name "${ko}.ko" 2>/dev/null | head -1)
