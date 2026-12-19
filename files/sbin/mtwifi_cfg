@@ -568,15 +568,18 @@ function mtwifi_cfg_setup(argv)
 
     local _htmode = cfg.config.htmode or (cfg.config.band == "5g" and "HE80" or "HE20")
     local _ht_bw, _vht_bw = 0, 0
+    -- bBssCoexEnable (pAd+0xca9037) is one card-wide flag overwritten by the
+    -- band profile the driver parses last, so a stale HT_BSSCoexistence=1 in
+    -- the 5G profile made the 2.4G OBSS scan run and drop HE40 back to 20MHz
+    -- even with noscan=1.  Only 2.4G 40MHz without noscan should enable it.
+    dats.HT_BSSCoexistence = 0
     if _htmode == "HT20" or _htmode == "VHT20" or _htmode == "HE20" then
         _ht_bw = 0
         _vht_bw = 0
     elseif _htmode == "HT40" or _htmode == "VHT40" or _htmode == "HE40" then
         _ht_bw = 1
         _vht_bw = 0
-        if cfg.config.noscan ~= nil and cfg.config.noscan == "1" then
-            dats.HT_BSSCoexistence = 0
-        else
+        if cfg.config.band == "2g" and (cfg.config.noscan == nil or cfg.config.noscan ~= "1") then
             dats.HT_BSSCoexistence = 1
         end
     elseif _htmode == "VHT80" or _htmode == "HE80" then
