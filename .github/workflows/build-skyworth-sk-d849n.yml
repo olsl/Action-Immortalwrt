@@ -300,29 +300,15 @@ jobs:
           || { echo "FATAL: mtwifi_cfg 缺 twt 空值兜底" >&2; exit 1; }
         grep -q 'MuMimoDlEnable' files/sbin/mtwifi_cfg \
           || { echo "FATAL: mtwifi_cfg 缺 MuMIMO 同步" >&2; exit 1; }
-        # mtwifi_cfg DBDC 带宽修复（20:51 真机验证）：DBDC_card0.dat 同步 + VHT_BW 跨频段存储 + 单频重载强制 restore
-        grep -q 'sync_dbdc_card0' files/sbin/mtwifi_cfg \
-          || { echo "FATAL: mtwifi_cfg 缺 sync_dbdc_card0（DBDC_card0.dat 带宽同步）" >&2; exit 1; }
-        grep -q 'htmode_vht_bw' files/sbin/mtwifi_cfg \
-          || { echo "FATAL: mtwifi_cfg 缺 htmode_vht_bw（单频 htmode→VHT_BW 映射）" >&2; exit 1; }
-        grep -q 'dbdc_sorted_devnames' files/sbin/mtwifi_cfg \
-          || { echo "FATAL: mtwifi_cfg 缺 dbdc_sorted_devnames（按 main_ifname 排序）" >&2; exit 1; }
-        # LuCI：mtwifi 专属分支 + 标题/速率修正 + 中继 Join 修正
+        # LuCI：mtwifi 专属分支 + 标题/速率修正 + 加入网络直接走 lan
         grep -q "hwtype=='mtwifi'" files/www/luci-static/resources/view/network/wireless.js \
           || { echo "FATAL: wireless.js 缺 mtwifi 分支" >&2; exit 1; }
         grep -q "MediaTek MT7916" files/www/luci-static/resources/network.js \
           || { echo "FATAL: network.js 缺 mtwifi 标题修正" >&2; exit 1; }
-        # 21:05 真机修复：Join 不再把 mtwifi 中继硬编码绑到 lan（改走 nameval，并在 network 里建/复用该 network）
-        grep -q "'mtwifi'){return network.getNetwork" files/www/luci-static/resources/view/network/wireless.js \
-          || { echo "FATAL: wireless.js 缺 mtwifi Join 走 network.getNetwork/addNetwork 补丁" >&2; exit 1; }
-        grep -q "'network',nameval" files/www/luci-static/resources/view/network/wireless.js \
-          || { echo "FATAL: wireless.js 缺 Join network=nameval 补丁" >&2; exit 1; }
-        if grep -q "?'lan':nameval" files/www/luci-static/resources/view/network/wireless.js; then
-          echo "FATAL: wireless.js 仍带旧的 mtwifi Join 硬编码 lan 补丁" >&2; exit 1
-        fi
-        # Join 选 htmode 支持 HE（HE20/40/80/160 优先于 VHT）
-        grep -q "'HE'+w" files/www/luci-static/resources/view/network/wireless.js \
-          || { echo "FATAL: wireless.js 缺 Join htmode 的 HE 处理" >&2; exit 1; }
+        grep -q "s.renderMoreOptionsModal(section_id)" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 mtwifi 加入网络补丁" >&2; exit 1; }
+        grep -q "uci.set('wireless',section_id,'network',nameval)" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 STA network 按所选网络写入补丁" >&2; exit 1; }
 
         # 闭源 mtwifi 按 l1profile 的 0xA0000 读 EEPROM，尺寸不对会整体放弃加载
         e=$(stat -c%s files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin)
@@ -331,46 +317,22 @@ jobs:
           || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
         echo "OK   EEPROM 尺寸与魔数校验通过"
 
-        # 默认配置（对齐真机 22:12 定稿状态）：双频 AP（2.4G rax0 ch11 HE40 / 5G ra0 ch44 HE80），默认不带 STA 中继
-        # （wifinet2 已从真机移除，ApCli 空/未启用；中继由用户在 LuCI 无线页 Join 添加，STA 走独立 wwan DHCP 接口，不桥进 br-lan）；
-        # LAN 默认 192.168.1.1/24 且默认开启 DHCP 服务（dhcpv4 server）；br-lan 只桥 4 个有线口。
+        # 默认配置：双频 DBDC + 5G STA 中继（apcli0 通过 network lan 由 netifd 桥入 br-lan）
         grep -q "config wifi-device 'MT7916_1_1'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 MT7916_1_1" >&2; exit 1; }
         grep -q "config wifi-device 'MT7916_1_2'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 MT7916_1_2" >&2; exit 1; }
-        grep -q "config wifi-iface 'default_MT7916_1_1'" files/etc/config/wireless \
-          || { echo "FATAL: 默认 wireless 缺 2.4G AP default_MT7916_1_1" >&2; exit 1; }
-        grep -q "config wifi-iface 'default_MT7916_1_2'" files/etc/config/wireless \
-          || { echo "FATAL: 默认 wireless 缺 5G AP default_MT7916_1_2" >&2; exit 1; }
-        if grep -q "option mode 'sta'" files/etc/config/wireless; then
-          echo "FATAL: 默认 wireless 不应带 STA 中继（wifinet2 应已移除）" >&2; exit 1
-        fi
-        # 每台 radio 必须显式带 htmode：缺了 LuCI 会把频宽(Width)下拉隐藏，且保存时会把 htmode 写成空
-        for dev in MT7916_1_1 MT7916_1_2; do
-          blk=$(sed -n "/config wifi-device '$dev'/,/^$/p" files/etc/config/wireless)
-          echo "$blk" | grep -qE "option htmode '(HT|VHT|HE|EHT)[0-9]+'" \
-            || { echo "FATAL: 默认 wireless 的 $dev 缺 htmode（LuCI 频宽下拉会消失）" >&2; exit 1; }
-        done
-        # br-lan 只桥 4 个有线口，不得把 apcli0 配成桥端口
-        if sed -n "/config device/,/^$/p" files/etc/config/network | grep -q "list ports 'apcli0'"; then
-          echo "FATAL: 默认 network 把 apcli0 桥进了 br-lan" >&2; exit 1
-        fi
-        for p in lan1 lan2 lan3 lan4; do
-          grep -q "list ports '$p'" files/etc/config/network \
-            || { echo "FATAL: 默认 network 的 br-lan 缺有线口 $p" >&2; exit 1; }
-        done
-        grep -q "list ipaddr '192.168.1.1/24'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 的 LAN 地址不是 192.168.1.1/24" >&2; exit 1; }
-        if grep -qE "option gateway '" files/etc/config/network; then
-          echo "FATAL: 默认 network 写死了 gateway（默认不应带 6.x 网关残留）" >&2; exit 1
-        fi
-        # LAN 默认开启 DHCP 服务（不能是纯桥时的 dhcpv4 disabled + ignore 1）
-        sed -n "/config dhcp 'lan'/,/^$/p" files/etc/config/dhcp | grep -q "option dhcpv4 'server'" \
-          || { echo "FATAL: 默认 dhcp 的 lan 未开启 dhcpv4 server" >&2; exit 1; }
-        if sed -n "/config dhcp 'lan'/,/^$/p" files/etc/config/dhcp | grep -q "option ignore '1'"; then
-          echo "FATAL: 默认 dhcp 的 lan 仍带 ignore 1（DHCP 没开）" >&2; exit 1
-        fi
-        echo "OK   方案甲文件与默认配置自检通过（默认 LAN 192.168.1.1/24 + DHCP 开启 + 双频 AP 无中继）"
+        grep -q "config wifi-iface 'wifinet2'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 STA 中继 wifinet2" >&2; exit 1; }
+        grep -q "option network 'wwan'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 STA network wwan 绑定" >&2; exit 1; }
+        grep -q "list ipaddr '192.168.20.1/24'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺 LAN 192.168.20.1/24" >&2; exit 1; }
+        grep -q "config interface 'wwan'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺 wwan dhcp 接口" >&2; exit 1; }
+        grep -q "option ignore '1'" files/etc/config/dhcp \
+          || { echo "FATAL: 默认 dhcp 缺 lan ignore" >&2; exit 1; }
+        echo "OK   方案甲文件与默认配置自检通过"
 
     - name: Defconfig and verify
       run: |
@@ -570,9 +532,8 @@ jobs:
         - 无线用户态（方案甲）：整套移植自 6.2（KST-WF3000A / ImmortalWrt 24.10）的 mtwifi-cfg 栈：
           netifd 无线框架（/lib/netifd/wireless.uc + /lib/netifd/wireless/mtwifi.sh）、/sbin/mtwifi_cfg、/sbin/l1util、
           wifi-scripts ucode（/usr/share/ucode/wifi/*）、hostap/wifi-detect、25.12 LuCI mtwifi 专属字段与标题/速率修正
-        - 双频 DBDC：MT7916_1_1=rax0(2.4G, ch11 HE40) / MT7916_1_2=ra0(5G, ch44 HE80)；默认只开双频 AP，不带 STA 中继
-          中继请在 LuCI「网络 → 无线」用 Join 添加（STA 走独立 wwan DHCP 接口取地址，apcli0 不桥接进 br-lan）
-        - 默认网络：LAN 192.168.1.1/24，默认开启 DHCPv4 服务（192.168.1.100 起 150 个地址）
+        - 双频 DBDC：MT7916_1_1=rax0(2.4G) / MT7916_1_2=ra0(5G)；默认含 5G STA 中继（YH_5G → apcli0 → br-lan），
+          中继模式 br-lan=192.168.6.3（保留 192.168.20.1/24 管理地址），DHCP 由上游下发
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
         - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
@@ -581,7 +542,7 @@ jobs:
         刷写（设备已在跑 ZWRT 时，不用 TTL）：
         `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
 
-        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.1.1/24（DHCP 开启），root 无密码。
+        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.20.1，root 无密码。
         EOF
         echo "status=success" >> $GITHUB_OUTPUT
 

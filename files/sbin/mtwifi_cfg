@@ -437,6 +437,7 @@ local function sync_dbdc_card0()
     if not f then return false end
     local ht = tostring(d2.HT_BW or 0) .. ";" .. tostring(d5.HT_BW or 0) .. ";"
     local vht = tostring(d5.VHT_BW or 0) .. ";" .. tostring(d2.VHT_BW or 0) .. ";"
+    local coex = tostring(d2.HT_BSSCoexistence or 0)
     local lines, changed = {}, false
     for line in f:lines() do
         if line:match("^HT_BW=") then
@@ -445,6 +446,10 @@ local function sync_dbdc_card0()
             lines[#lines + 1] = nl
         elseif line:match("^VHT_BW=") then
             local nl = "VHT_BW=" .. vht
+            if line ~= nl then changed = true end
+            lines[#lines + 1] = nl
+        elseif line:match("^HT_BSSCoexistence=") then
+            local nl = "HT_BSSCoexistence=" .. coex
             if line ~= nl then changed = true end
             lines[#lines + 1] = nl
         else
@@ -458,7 +463,7 @@ local function sync_dbdc_card0()
             w:write(table.concat(lines, "\n") .. "\n")
             w:close()
             os.execute("sync")
-            nixio.syslog("info", "mtwifi-cfg: sync DBDC_card0.dat HT_BW=" .. ht .. " VHT_BW=" .. vht)
+            nixio.syslog("info", "mtwifi-cfg: sync DBDC_card0.dat HT_BW=" .. ht .. " VHT_BW=" .. vht .. " HT_BSSCoexistence=" .. coex)
         end
     end
     return changed

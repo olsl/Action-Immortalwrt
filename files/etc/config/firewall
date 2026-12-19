@@ -14,8 +14,8 @@ config zone
 	option input 'ACCEPT'
 	option output 'ACCEPT'
 	option forward 'ACCEPT'
-	option masq '1'
 	list network 'lan'
+	option masq '1'
 
 config zone
 	option name 'wan'
@@ -26,6 +26,7 @@ config zone
 	option mtu_fix '1'
 	list network 'wan'
 	list network 'wan6'
+	list network 'wwan'
 
 config forwarding
 	option src 'lan'
