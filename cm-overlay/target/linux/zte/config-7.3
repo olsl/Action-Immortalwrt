@@ -58,3 +58,6 @@ CONFIG_BRIDGE_NETFILTER=m
 
 # ---- BBR 拥塞控制 ----
 CONFIG_TCP_CONG_BBR=m
+# 把内核 .config 暴露到 /proc/config.gz：出问题能直接从设备核对 CONFIG_WEXT_* / WPA 等符号
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y

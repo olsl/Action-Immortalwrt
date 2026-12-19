@@ -1,0 +1,175 @@
+#!/usr/bin/lua
+-- SPDX-License-Identifier: GPL-2.0-only
+--
+-- SK-D849N CM: 把 UCI/LuCI 的无线配置同步进 MTK 闭源驱动的 dat profile。
+--
+-- 闭源 mtwifi 只认 /etc/wireless/mt7916/mt7916.dbdc.b0.dat (2.4G) 与 b1.dat (5G)，
+-- /lib/wifi/mtwifi.lua 和 /usr/lib/lua/mtkwifi.lua 都只 load_profile 读、从不写，
+-- 所以不在这一步同步的话，LuCI 里改的 SSID / 密码根本不会进驱动，AP 永远是 OPEN。
+--
+-- 用法：
+--   sk-d849n-sync-dat           只把 UCI 写进 dat（持久化，重启后由 dat 生效）
+--   sk-d849n-sync-dat --apply   另外用 iwpriv 立刻下发给已经在跑的接口
+--
+-- 只动 SSID1 / AuthMode / EncrypType / WPAPSK1 四个 key，其余行（含中继 ApCli*、
+-- 信道、带宽等手工配置）原样保留。UCI 里 encryption=none 时写回 OPEN/NONE，
+-- 与出厂默认一致。
+
+local PROFILE_DIR = "/etc/wireless/mt7916/"
+
+-- 接口 -> dat 文件
+local IF_TO_DAT = {
+	ra0  = "mt7916.dbdc.b0.dat",
+	rax0 = "mt7916.dbdc.b1.dat",
+}
+
+-- wifi-device section 名 -> 接口名（uci-defaults 与 wifi detect 都是这么命名的）
+local DEV_TO_IF = {
+	ra00 = "ra0",
+	ra01 = "rax0",
+	ra   = "ra0",
+	rax  = "rax0",
+}
+
+local APPLY = false
+for _, a in ipairs(arg or {}) do
+	if a == "--apply" then APPLY = true end
+end
+
+local function sh(cmd)
+	local f = io.popen(cmd .. " 2>/dev/null")
+	if not f then return "" end
+	local v = f:read("*a") or ""
+	f:close()
+	return (v:gsub("%s+$", ""))
+end
+
+local function uget(sec, opt)
+	return sh(string.format("uci -q get wireless.%s.%s", sec, opt))
+end
+
+-- 只替换 "key=..." 这一行，找不到就追加；返回是否有改动
+local function set_kv(path, key, val)
+	local fd = io.open(path, "r")
+	if not fd then return false end
+	local out, found, changed = {}, false, false
+	for line in fd:lines() do
+		if line:match("^" .. key .. "=") then
+			local newline = key .. "=" .. val
+			if line ~= newline then changed = true end
+			out[#out + 1] = newline
+			found = true
+		else
+			out[#out + 1] = line
+		end
+	end
+	fd:close()
+	if not found then
+		out[#out + 1] = key .. "=" .. val
+		changed = true
+	end
+	if not changed then return false end
+	local w = io.open(path, "w")
+	if not w then return false end
+	w:write(table.concat(out, "\n") .. "\n")
+	w:close()
+	return true
+end
+
+local function enc_map(enc)
+	enc = (enc or "none"):lower()
+	if enc == "" or enc == "none" then return "OPEN", "NONE" end
+	if enc == "psk" then return "WPAPSK", "TKIPAES" end
+	if enc == "psk2" then return "WPA2PSK", "AES" end
+	if enc == "psk-mixed" or enc == "psk+psk2" or enc == "psk2+psk" then
+		return "WPAPSKWPA2PSK", "AES"
+	end
+	if enc == "psk2+ccmp" then return "WPA2PSK", "AES" end
+	if enc == "sae" then return "WPA3PSK", "AES" end
+	if enc == "sae-mixed" then return "WPA3PSKWPA2PSK", "AES" end
+	-- 不认识的加密方式一律按开放处理，绝不让 AP 变成连不上的半死状态
+	return "OPEN", "NONE"
+end
+
+local function shq(s)
+	-- 单引号包裹，内部单引号转义
+	return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function iwpriv(ifname, kv)
+	if not ifname or ifname == "" then return end
+	if sh("test -e /sys/class/net/" .. ifname .. " && echo y") ~= "y" then return end
+	os.execute("iwpriv " .. ifname .. " set " .. shq(kv) .. " >/dev/null 2>&1")
+end
+
+-- 收集所有 wifi-iface section
+local secs = {}
+do
+	local f = io.popen("uci -q show wireless 2>/dev/null")
+	if f then
+		for line in f:lines() do
+			local s = line:match("^wireless%.([%w_%-]+)=wifi%-iface$")
+			if s then secs[#secs + 1] = s end
+		end
+		f:close()
+	end
+end
+
+local rc = 0
+
+for _, sec in ipairs(secs) do
+	local mode = uget(sec, "mode")
+	if mode == "" or mode == "ap" then
+		local ifname = uget(sec, "ifname")
+		if ifname == "" then
+			local dev = uget(sec, "device")
+			ifname = DEV_TO_IF[dev] or ""
+		end
+		local datname = IF_TO_DAT[ifname]
+		if datname then
+			local path = PROFILE_DIR .. datname
+			local ssid = uget(sec, "ssid")
+			local enc  = uget(sec, "encryption")
+			local key  = uget(sec, "key")
+
+			local auth, cryp = enc_map(enc)
+			if auth ~= "OPEN" and (key == "" or #key < 8) then
+				-- 开了加密却没有合法密码（WPA-PSK 最少 8 位），退回开放
+				auth, cryp = "OPEN", "NONE"
+			end
+
+			local changed = false
+			if ssid ~= "" then
+				changed = set_kv(path, "SSID1", ssid) or changed
+			end
+			changed = set_kv(path, "AuthMode", auth) or changed
+			changed = set_kv(path, "EncrypType", cryp) or changed
+			changed = set_kv(path, "WPAPSK1", key) or changed
+
+			if changed or APPLY then
+				io.stderr:write(string.format(
+					"[sync-dat] %s -> %s SSID1=%s AuthMode=%s EncrypType=%s%s\n",
+					sec, datname, ssid, auth, cryp,
+					changed and " (dat 已更新)" or ""))
+			end
+
+			if APPLY then
+				if ssid ~= "" then
+					iwpriv(ifname, "SSID=" .. ssid)
+				end
+				iwpriv(ifname, "AuthMode=" .. auth)
+				iwpriv(ifname, "EncrypType=" .. cryp)
+				if auth ~= "OPEN" then
+					iwpriv(ifname, "WPAPSK=" .. key)
+				end
+			end
+
+			if APPLY then
+				-- AP 的 beacon/PSK 变化后，让驱动重算一遍 BSS 参数（失败无害）
+				os.execute("killall -HUP radxd >/dev/null 2>&1")
+			end
+		end
+	end
+end
+
+os.exit(rc)

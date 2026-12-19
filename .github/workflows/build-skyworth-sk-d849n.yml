@@ -209,7 +209,8 @@ jobs:
         # 执行位兜底：git 里若是 644，镜像里 /sbin/wifi 会 Permission denied，无线永远起不来
         chmod +x openwrt/files/sbin/wifi \
                  openwrt/files/etc/init.d/mtwifi-bootstrap \
-                 openwrt/files/lib/preinit/81_zte_mtwifi_caldata 2>/dev/null || true
+                 openwrt/files/lib/preinit/81_zte_mtwifi_caldata \
+                 openwrt/files/usr/sbin/sk-d849n-sync-dat 2>/dev/null || true
         find openwrt/files -type f -path '*/uci-defaults/*' -exec chmod +x {} \; 2>/dev/null || true
         ls -l openwrt/files/sbin/wifi openwrt/files/etc/init.d/mtwifi-bootstrap openwrt/files/lib/preinit/81_zte_mtwifi_caldata
         [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
@@ -225,7 +226,8 @@ jobs:
           files/etc/init.d/mtwifi-bootstrap \
           files/etc/wireless/mt7916/mt7916-sku.dat \
           files/etc/wireless/mt7916/mt7916.dbdc.b0.dat \
-          files/etc/wireless/mt7916/mt7916.dbdc.b1.dat ; do
+          files/etc/wireless/mt7916/mt7916.dbdc.b1.dat \
+          files/usr/sbin/sk-d849n-sync-dat ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
         # 闭源 mtwifi 按 l1profile 的 0xA0000 读 EEPROM，尺寸不对会整体放弃加载
@@ -234,6 +236,13 @@ jobs:
         head -c 2 files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin | od -An -tx1 | grep -q '16 79' \
           || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
         echo "OK   EEPROM 尺寸与魔数校验通过"
+        # 加密链路：dat 同步脚本必须可执行，且 mtwifi_up 里真的调了它（否则 LuCI 改密码永远不生效）
+        [ -x files/usr/sbin/sk-d849n-sync-dat ] || { echo "FATAL: sk-d849n-sync-dat 没有执行位" >&2; exit 1; }
+        grep -q "sk-d849n-sync-dat --apply" files/lib/wifi/mtwifi.lua \
+          || { echo "FATAL: mtwifi.lua 里没有挂 sync-dat --apply" >&2; exit 1; }
+        grep -q "sk-d849n-sync-dat" files/lib/wifi/mtwifi.lua \
+          || { echo "FATAL: mtwifi.lua 里没有挂 sync-dat" >&2; exit 1; }
+        echo "OK   加密同步链路已挂接"
 
     - name: Defconfig and verify
       run: |

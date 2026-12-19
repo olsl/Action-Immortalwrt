@@ -130,6 +130,10 @@ function mtwifi_up(devname)
 
     nixio.syslog("debug", "mtwifi called!")
 
+    -- 闭源驱动只认 /etc/wireless/mt7916/*.dat，mtwifi/mtkwifi 都只读不写；
+    -- 先把 LuCI/UCI 里的 SSID 与加密参数同步进 dat，改密码才有机会生效。
+    os.execute("/usr/bin/lua /usr/sbin/sk-d849n-sync-dat")
+
     local devs, l1parser = mtkwifi.__get_l1dat()
     -- l1 profile present, good!
     if l1parser and devs then
@@ -215,6 +219,10 @@ function mtwifi_up(devname)
             end
         end
         d8021xd_chk(devname, dev.ext_ifname, dev.main_ifname, true)
+
+        -- 接口已经 up，把刚才写进 dat 的 SSID/加密参数直接 iwpriv 下发，
+        -- 这样在 LuCI 上改完点应用就即时生效，不用等下次重启。
+        os.execute("/usr/bin/lua /usr/sbin/sk-d849n-sync-dat --apply")
     else
         nixio.syslog("debug", "mtwifi_up: skip "..devname..", config(l1profile) not exist")
     end
