@@ -91,6 +91,37 @@ local function enc_map(enc)
 	return "OPEN", "NONE"
 end
 
+-- UCI htmode -> dat 的 HT_BW / VHT_BW 编码（0=20M 1=40M 2=80M 3=160M）
+local function bw_map(htmode)
+	htmode = (htmode or ""):upper():gsub("%s", "")
+	if htmode == "" then return nil end
+	local n
+	n = htmode:match("^VHT(%d+)$")
+	if n then
+		n = tonumber(n)
+		if n == 20 then return "1", "0" end
+		if n == 40 then return "1", "1" end
+		if n == 80 then return "1", "2" end
+		if n == 160 then return "1", "3" end
+		return nil
+	end
+	n = htmode:match("^HT(%d+)$")
+	if n then
+		n = tonumber(n)
+		return (n == 40) and "1" or "0", "0"
+	end
+	n = htmode:match("^HE(%d+)$")
+	if n then
+		n = tonumber(n)
+		if n == 20 then return "0", "0" end
+		if n == 40 then return "1", "0" end
+		if n == 80 then return "1", "2" end
+		if n == 160 then return "1", "3" end
+		return nil
+	end
+	return nil
+end
+
 local function shq(s)
 	-- 单引号包裹，内部单引号转义
 	return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
@@ -145,6 +176,27 @@ for _, sec in ipairs(secs) do
 			changed = set_kv(path, "AuthMode", auth) or changed
 			changed = set_kv(path, "EncrypType", cryp) or changed
 			changed = set_kv(path, "WPAPSK1", key) or changed
+
+			-- 信道：UCI 里 wifi-device 显式写了数字才覆盖，auto 写回自动选择，
+			-- 没写（默认那套配置）就完全不碰，保持 dat 原样。
+			local devsec = uget(sec, "device")
+			local ch = uget(devsec, "channel")
+			if ch == "auto" then
+				changed = set_kv(path, "Channel", "0") or changed
+				changed = set_kv(path, "AutoChannelSelect", "3") or changed
+			elseif tonumber(ch) then
+				changed = set_kv(path, "Channel", ch) or changed
+				changed = set_kv(path, "AutoChannelSelect", "0") or changed
+			end
+
+			-- 带宽：只在 UCI 写了 htmode 时同步
+			local hb, vb = bw_map(uget(devsec, "htmode"))
+			if hb then
+				changed = set_kv(path, "HT_BW", hb) or changed
+			end
+			if vb then
+				changed = set_kv(path, "VHT_BW", vb) or changed
+			end
 
 			if changed or APPLY then
 				io.stderr:write(string.format(
