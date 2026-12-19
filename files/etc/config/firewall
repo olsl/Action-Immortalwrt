@@ -26,7 +26,6 @@ config zone
 	option mtu_fix '1'
 	list network 'wan'
 	list network 'wan6'
-	list network 'wwan'
 
 config forwarding
 	option src 'lan'

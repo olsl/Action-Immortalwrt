@@ -44,12 +44,3 @@ config wifi-iface 'default_MT7916_1_2'
 	option key 'olslolsl'
 	option ieee80211k '1'
 
-config wifi-iface 'wifinet2'
-	option device 'MT7916_1_2'
-	option mode 'sta'
-	option ssid 'YH_5G'
-	option encryption 'psk2'
-	option key 'olsl17332133124%%'
-	option bssid 'E0:EF:02:86:CB:0F'
-	option network 'wwan'
-
