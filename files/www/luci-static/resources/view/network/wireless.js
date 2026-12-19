@@ -280,13 +280,13 @@ if(ws.device==radioDev.getName())
 
 uci.set('wireless',ws['.name'],'disabled','1');uci.unset('wireless',radioDev.getName(),'disabled');}
 
-const htmodes=radioDev.getHTModes();if(bss.vht_operation&&htmodes&&htmodes.indexOf('VHT20')!==-1){for(let w=bss.vht_operation.channel_width;w>=20;w/=2){if(htmodes.indexOf('VHT'+w)!==-1){uci.set('wireless',radioDev.getName(),'htmode','VHT'+w);break;}}}
+const htmodes=radioDev.getHTModes();if(bss.vht_operation&&htmodes&&(htmodes.indexOf('VHT20')!==-1||htmodes.indexOf('HE20')!==-1)){for(let w=bss.vht_operation.channel_width;w>=20;w/=2){if(htmodes.indexOf('HE'+w)!==-1){uci.set('wireless',radioDev.getName(),'htmode','HE'+w);break;}else if(htmodes.indexOf('VHT'+w)!==-1){uci.set('wireless',radioDev.getName(),'htmode','VHT'+w);break;}}}
 
 else if(bss.ht_operation&&htmodes&&htmodes.indexOf('HT20')!==-1){const w=(bss.ht_operation.secondary_channel_offset=='no secondary')?20:40;uci.set('wireless',radioDev.getName(),'htmode','HT'+w);}
 
 else{uci.unset('wireless',radioDev.getName(),'htmode');}
 
-uci.set('wireless',radioDev.getName(),'channel',bss.channel);section_id=next_free_sid(wifi_sections.length);uci.add('wireless','wifi-iface',section_id);uci.set('wireless',section_id,'device',radioDev.getName());uci.set('wireless',section_id,'mode',(bss.mode=='Ad-Hoc')?'adhoc':'sta');uci.set('wireless',section_id,'network',(uci.get('wireless',radioDev.getName(),'type')=='mtwifi')?'lan':nameval);if(bss.ssid!=null){uci.set('wireless',section_id,'ssid',bss.ssid);if(bssidval=='1')
+uci.set('wireless',radioDev.getName(),'channel',bss.channel);section_id=next_free_sid(wifi_sections.length);uci.add('wireless','wifi-iface',section_id);uci.set('wireless',section_id,'device',radioDev.getName());uci.set('wireless',section_id,'mode',(bss.mode=='Ad-Hoc')?'adhoc':'sta');uci.set('wireless',section_id,'network',nameval);if(bss.ssid!=null){uci.set('wireless',section_id,'ssid',bss.ssid);if(bssidval=='1')
 
 uci.set('wireless',section_id,'bssid',bss.bssid);}
 
@@ -306,7 +306,7 @@ else if(is_wep){uci.set('wireless',section_id,'encryption','wep-open');uci.set('
 
 else{uci.set('wireless',section_id,'encryption','none');}
 
-if(uci.get('wireless',radioDev.getName(),'type')=='mtwifi')return Promise.resolve();return network.addNetwork(nameval,{proto:'dhcp'}).then(function(net){firewall.deleteNetwork(net.getName());const zonePromise=zoneval?firewall.getZone(zoneval).then(function(zone){return zone||firewall.addZone(zoneval);}):Promise.resolve();return zonePromise.then(function(zone){if(zone)
+if(uci.get('wireless',radioDev.getName(),'type')=='mtwifi'){return network.getNetwork(nameval).then(function(net){if(net&&!net.isEmpty())return net;return network.addNetwork(nameval,{proto:'dhcp'});}).then(function(net){if(!net)return;firewall.deleteNetwork(net.getName());const zp=zoneval?firewall.getZone(zoneval).then(function(zone){return zone||firewall.addZone(zoneval);}):Promise.resolve();return zp.then(function(zone){if(zone)zone.addNetwork(net.getName());});});}return network.addNetwork(nameval,{proto:'dhcp'}).then(function(net){firewall.deleteNetwork(net.getName());const zonePromise=zoneval?firewall.getZone(zoneval).then(function(zone){return zone||firewall.addZone(zoneval);}):Promise.resolve();return zonePromise.then(function(zone){if(zone)
 
 zone.addNetwork(net.getName());});});}).then(L.bind(function(){ui.showModal(null,E('p',{'class':'spinning'},[_('Loading data…')]));return this.renderMoreOptionsModal(section_id);},this));};s.handleJoin=function(radioDev,bss,ev){if(this.pollFn)
 

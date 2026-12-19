@@ -331,7 +331,9 @@ jobs:
           || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
         echo "OK   EEPROM 尺寸与魔数校验通过"
 
-        # 默认配置：双频 DBDC + 5G STA 中继（纯桥：apcli0 作为 br-lan 网桥端口，br-lan=192.168.6.5/24，DHCP 交上游）
+        # 默认配置（对齐真机 21:45 定稿状态）：双频 AP + 5G STA 中继预置；
+        # 默认是路由(NAT)模式：wifinet2(STA) 绑 wwan 接口（proto dhcp）向上游取地址，apcli0 不桥接进 br-lan；
+        # LAN 默认 192.168.1.1/24 且默认开启 DHCP 服务（dnsmasq 给下游发地址）。
         grep -q "config wifi-device 'MT7916_1_1'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 MT7916_1_1" >&2; exit 1; }
         grep -q "config wifi-device 'MT7916_1_2'" files/etc/config/wireless \
@@ -340,23 +342,37 @@ jobs:
           || { echo "FATAL: 默认 wireless 缺 STA 中继 wifinet2" >&2; exit 1; }
         grep -q "option mode 'sta'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 STA mode" >&2; exit 1; }
-        # STA 不得绑到 wwan 之类的三层 DHCP 接口（会和 br-lan 桥抢 apcli0）——6.2 同款：不绑 network，靠桥端口
-        if grep -q "option network 'wwan'" files/etc/config/wireless; then
-          echo "FATAL: 默认 wireless 的 STA 仍绑 network wwan（会与 br-lan 桥冲突）" >&2; exit 1
+        # STA 走三层 DHCP 接口 wwan（apcli0 不进 br-lan 桥）
+        grep -q "option network 'wwan'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 的 STA 未绑 network wwan" >&2; exit 1; }
+        # 每台 radio 必须显式带 htmode：缺了 LuCI 会把频宽(Width)下拉隐藏，且保存时会把 htmode 写成空
+        for dev in MT7916_1_1 MT7916_1_2; do
+          blk=$(sed -n "/config wifi-device '$dev'/,/^$/p" files/etc/config/wireless)
+          echo "$blk" | grep -qE "option htmode '(HT|VHT|HE|EHT)[0-9]+'" \
+            || { echo "FATAL: 默认 wireless 的 $dev 缺 htmode（LuCI 频宽下拉会消失）" >&2; exit 1; }
+        done
+        # br-lan 只桥 4 个有线口，不得把 apcli0 配成桥端口
+        if sed -n "/config device/,/^$/p" files/etc/config/network | grep -q "list ports 'apcli0'"; then
+          echo "FATAL: 默认 network 仍把 apcli0 桥进 br-lan（默认应为路由/NAT 模式）" >&2; exit 1
         fi
-        grep -q "list ports 'apcli0'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 的 br-lan 缺 apcli0 桥端口" >&2; exit 1; }
-        grep -q "list ipaddr '192.168.6.5/24'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 缺 br-lan 同网段地址 192.168.6.5/24" >&2; exit 1; }
-        # 192.168.6.1 是上游网关，绝不能配成 br-lan 自己的地址（会抢上游 ARP）
-        if grep -qE "list ipaddr '192\.168\.6\.1('|/32')" files/etc/config/network; then
-          echo "FATAL: 默认 network 把上游网关 192.168.6.1 配成了本机地址" >&2; exit 1
+        grep -q "list ports 'lan1'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 的 br-lan 缺有线口 lan1" >&2; exit 1; }
+        grep -q "list ipaddr '192.168.1.1/24'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 的 LAN 地址不是 192.168.1.1/24" >&2; exit 1; }
+        if grep -qE "option gateway '" files/etc/config/network; then
+          echo "FATAL: 默认 network 写死了 gateway（默认应由 wwan DHCP 下发默认路由）" >&2; exit 1
         fi
-        grep -q "option gateway '192.168.6.1'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 缺默认网关 192.168.6.1" >&2; exit 1; }
-        grep -q "option ignore '1'" files/etc/config/dhcp \
-          || { echo "FATAL: 默认 dhcp 缺 lan ignore（应由上游发地址）" >&2; exit 1; }
-        echo "OK   方案甲文件与默认配置自检通过"
+        grep -q "config interface 'wwan'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺 wwan 接口（apcli0 的 DHCP 客户端）" >&2; exit 1; }
+        sed -n "/config interface 'wwan'/,/^$/p" files/etc/config/network | grep -q "option proto 'dhcp'" \
+          || { echo "FATAL: 默认 network 的 wwan 不是 proto dhcp" >&2; exit 1; }
+        # LAN 默认开启 DHCP 服务（不能是纯桥时的 dhcpv4 disabled + ignore 1）
+        sed -n "/config dhcp 'lan'/,/^$/p" files/etc/config/dhcp | grep -q "option dhcpv4 'server'" \
+          || { echo "FATAL: 默认 dhcp 的 lan 未开启 dhcpv4 server" >&2; exit 1; }
+        if sed -n "/config dhcp 'lan'/,/^$/p" files/etc/config/dhcp | grep -q "option ignore '1'"; then
+          echo "FATAL: 默认 dhcp 的 lan 仍带 ignore 1（DHCP 没开）" >&2; exit 1
+        fi
+        echo "OK   方案甲文件与默认配置自检通过（默认 LAN 192.168.1.1/24 + DHCP 开启 + STA 走 wwan 非桥接）"
 
     - name: Defconfig and verify
       run: |
@@ -556,9 +572,9 @@ jobs:
         - 无线用户态（方案甲）：整套移植自 6.2（KST-WF3000A / ImmortalWrt 24.10）的 mtwifi-cfg 栈：
           netifd 无线框架（/lib/netifd/wireless.uc + /lib/netifd/wireless/mtwifi.sh）、/sbin/mtwifi_cfg、/sbin/l1util、
           wifi-scripts ucode（/usr/share/ucode/wifi/*）、hostap/wifi-detect、25.12 LuCI mtwifi 专属字段与标题/速率修正
-        - 双频 DBDC：MT7916_1_1=rax0(2.4G) / MT7916_1_2=ra0(5G)；默认含 5G STA 中继（YH_5G → apcli0）
-          apcli0 作为 br-lan 的网桥端口（与 6.2 同款纯桥），br-lan=192.168.6.5/24（网关/DNS 192.168.6.1），DHCP 由上游下发；
-          中继接口可在 LuCI「网络 → 接口 → 设备 → br-lan 网桥端口」里手工加入/移出
+        - 双频 DBDC：MT7916_1_1=rax0(2.4G, ch11 HE40) / MT7916_1_2=ra0(5G, ch44 HE80)；预置 5G STA 中继（YH_5G → apcli0）
+          默认是路由(NAT)模式：STA 绑 wwan 接口（proto dhcp）向上游取地址，apcli0 不桥接进 br-lan；
+          LAN 默认 192.168.1.1/24 且默认开启 DHCP 服务（192.168.1.100 起 150 个地址），上游地址/默认路由由 wwan DHCP 获取
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
         - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
@@ -567,7 +583,7 @@ jobs:
         刷写（设备已在跑 ZWRT 时，不用 TTL）：
         `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
 
-        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.20.1（固件内为 192.168.6.5/24 桥接，中继未连上时插网线直连），root 无密码。
+        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.1.1/24（DHCP 开启），root 无密码。
         EOF
         echo "status=success" >> $GITHUB_OUTPUT
 
