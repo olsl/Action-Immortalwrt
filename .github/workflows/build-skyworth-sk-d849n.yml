@@ -227,9 +227,17 @@ jobs:
           files/etc/wireless/mt7916/mt7916-sku.dat \
           files/etc/wireless/mt7916/mt7916.dbdc.b0.dat \
           files/etc/wireless/mt7916/mt7916.dbdc.b1.dat \
-          files/usr/sbin/sk-d849n-sync-dat ; do
+          files/usr/sbin/sk-d849n-sync-dat \
+          files/usr/share/rpcd/ucode/netifd-wireless-compat ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
+        # LuCI 25.12 无线页依赖 network.wireless ubus 对象；闭源 mtwifi 无
+        # /lib/netifd/wireless/，netifd 不注册该对象 -> 无线页显示"不可用"。
+        # 该 ucode 插件在 /usr/share/rpcd/ucode/ 提供只读 network.wireless.status。
+        mkdir -p openwrt/files/usr/share/rpcd/ucode
+        grep -q "'network.wireless'" files/usr/share/rpcd/ucode/netifd-wireless-compat \
+          || { echo "FATAL: compat 插件未注册 network.wireless" >&2; exit 1; }
+        echo "OK   network.wireless ubus 兼容插件已落地"
         # 闭源 mtwifi 按 l1profile 的 0xA0000 读 EEPROM，尺寸不对会整体放弃加载
         e=$(stat -c%s files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin)
         [ "$e" = "655360" ] || { echo "FATAL: 内置 EEPROM 尺寸 $e != 655360" >&2; exit 1; }
