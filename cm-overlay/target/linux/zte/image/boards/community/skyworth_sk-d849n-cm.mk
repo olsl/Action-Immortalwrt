@@ -42,5 +42,23 @@ define Device/skyworth_sk-d849n-cm
 	kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether
   # 同时接受 CM 新名与本机实测的 board_name，方便从现有 ZWRT 直接 sysupgrade
   SUPPORTED_DEVICES += skyworth,sk-d849n-cm skyworth,sk-d849n
+  # 内存引导包（首次安装/救砖）：initramfs FIT 也封 0x99999999 槽头，可直接写 kernel1。
+  # 关键：它的 DTS 与正式固件完全一致（156M 合并分区），所以引导起来就能直接
+  # ubiformat/sysupgrade 建盘，不会出现「引导内核与系统内核分区表不一致」。
+  KERNEL_INITRAMFS = kernel-bin | gzip | fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | zte-onu-kernel-slot 0x2000000
+
+  # 额外产出一个「整块 UBI 镜像」：原厂系统里没有 ubiformat/ubimkvol/ubiupdatevol，
+  # 只有 nandwrite。有了这个包，在原厂 shell 里一条命令就能写好系统盘：
+  #   nandwrite -p /dev/mtd<ubi 分区> <img>-rootfs.ubi
+  IMAGES += rootfs.ubi
 endef
 TARGET_DEVICES += skyworth_sk-d849n-cm
+
+# 整块 UBI 镜像：rootfs(30M, squashfs) + rootfs_data(空, 首挂自动格式化)
+# 参数与 DTS 里的合并分区严格一致：0x6000000..0xfc00000 = 0x9c00000，PEB 128KiB，页 2KiB
+define Build/d849n-whole-ubi
+	sh $(TOPDIR)/target/linux/zte/scripts/d849n-mkubi.sh $(STAGING_DIR_HOST) "$(IMAGE_ROOTFS)" "$@" 0x9c00000 0x20000 2048 || { \
+		echo "WARN: 整块 UBI 镜像生成失败（不影响 sysupgrade 主产物）"; \
+		rm -f "$@"; }
+endef
+IMAGE/rootfs.ubi := d849n-whole-ubi
