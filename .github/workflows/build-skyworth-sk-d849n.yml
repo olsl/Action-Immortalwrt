@@ -240,6 +240,10 @@ jobs:
                  openwrt/files/etc/rc.wps/40-wps_ap \
                  openwrt/files/etc/rc.wps/50-wps_sta 2>/dev/null || true
         [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
+        # ---- 关键软链兜底（即使 git/checkout 丢了 symlink 也补上）----
+        ln -sfn libkvcutil.so.1.0.0.0 openwrt/files/lib/libkvcutil.so.1
+        ln -sfn libubox.so.20260213 openwrt/files/lib/libubox.so.20240329
+        ln -sfn libubus.so.20251202 openwrt/files/lib/libubus.so.20250102
 
         echo "=== 方案甲（mtwifi-cfg 整套移植）文件落地自检 ==="
         cd openwrt
@@ -278,6 +282,9 @@ jobs:
           files/usr/lib/lua/datconf.so \
           files/usr/bin/iwinfo \
           files/usr/bin/kvcedit \
+          files/usr/lib/libiwinfo.so.20230701 \
+          files/usr/lib/rpcd/iwinfo.so \
+          files/lib/netifd/utils.uc \
           files/lib/libkvcutil.so.1.0.0.0 \
           files/lib/preinit/81_zte_mtwifi_caldata \
           files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin \
@@ -304,6 +311,26 @@ jobs:
           files/lib/wifi/mtwifi.lua ; do
           [ ! -e "$old" ] || { echo "FATAL: 旧路线文件仍在 files/ 里: $old" >&2; exit 1; }
         done
+
+        # ---- 刷机后无线可用性关键修复固化自检 ----
+        # 1) libkvcutil.so.1 软链：datconf.so -> mtwifi_cfg 依赖；缺了 mtwifi_cfg 直接起不来，整机无线失效
+        [ -L files/lib/libkvcutil.so.1 ] && [ "$(readlink files/lib/libkvcutil.so.1)" = "libkvcutil.so.1.0.0.0" ] \
+          || { echo "FATAL: 缺 files/lib/libkvcutil.so.1 -> libkvcutil.so.1.0.0.0 软链（mtwifi_cfg 无法加载 datconf）" >&2; exit 1; }
+        # 2) 完整 iwinfo（含 wext/mtk 后端）+ rpcd iwinfo 插件：LuCI 无线页显示信道/速率/信号/客户端
+        [ "$(stat -c%s files/usr/lib/libiwinfo.so.20230701)" = "131125" ] \
+          || { echo "FATAL: files/usr/lib/libiwinfo.so.20230701 不是完整版(应为 131125B，含 wext 后端)" >&2; exit 1; }
+        [ "$(stat -c%s files/usr/lib/rpcd/iwinfo.so)" = "65738" ] \
+          || { echo "FATAL: files/usr/lib/rpcd/iwinfo.so 不是完整版(应为 65738B)" >&2; exit 1; }
+        [ "$(stat -c%s files/usr/bin/iwinfo)" = "66062" ] \
+          || { echo "FATAL: files/usr/bin/iwinfo 大小异常" >&2; exit 1; }
+        # 3) 上述完整库是 24.10 构建，依赖旧 soname；建软链指向本镜像的库（已验证兼容）
+        [ -L files/lib/libubox.so.20240329 ] && [ "$(readlink files/lib/libubox.so.20240329)" = "libubox.so.20260213" ] \
+          || { echo "FATAL: 缺 files/lib/libubox.so.20240329 软链" >&2; exit 1; }
+        [ -L files/lib/libubus.so.20250102 ] && [ "$(readlink files/lib/libubus.so.20250102)" = "libubus.so.20251202" ] \
+          || { echo "FATAL: 缺 files/lib/libubus.so.20250102 软链" >&2; exit 1; }
+        # 4) netifd handler_load 稳健版：原版用 mkstemp+system 重定向偶发读不到 dump，导致 mtwifi handler 未注册、无线空
+        grep -q 'readfile(tmp)' files/lib/netifd/utils.uc && grep -q 'netifd-.*dump' files/lib/netifd/utils.uc \
+          || { echo "FATAL: files/lib/netifd/utils.uc 不是稳健版 handler_load" >&2; exit 1; }
 
         # /sbin/wifi 必须是新栈（ubus network.wireless），不是 ZWRT 旧 Lua
         grep -q 'network.wireless' files/sbin/wifi \
@@ -341,8 +368,12 @@ jobs:
           || { echo "FATAL: 默认 wireless 缺 STA 中继 wifinet2" >&2; exit 1; }
         grep -q "option network 'wwan'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 STA network wwan 绑定" >&2; exit 1; }
-        grep -q "list ipaddr '192.168.20.1/24'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 缺 LAN 192.168.20.1/24" >&2; exit 1; }
+        grep -q "list ipaddr '192.168.1.1/24'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺 LAN 192.168.1.1/24" >&2; exit 1; }
+        ! grep -q "192.168.20.1" files/etc/config/network \
+          || { echo "FATAL: 默认 network 仍残留旧地址 192.168.20.1" >&2; exit 1; }
+        grep -q "network.lan.ipaddr='192.168.1.1'" target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
+          || { echo "FATAL: uci-defaults 未把 LAN 固定为 192.168.1.1（sysupgrade 后 IP 会不对）" >&2; exit 1; }
         grep -q "config interface 'wwan'" files/etc/config/network \
           || { echo "FATAL: 默认 network 缺 wwan dhcp 接口" >&2; exit 1; }
         grep -q "option ignore '1'" files/etc/config/dhcp \
@@ -548,7 +579,7 @@ jobs:
           netifd 无线框架（/lib/netifd/wireless.uc + /lib/netifd/wireless/mtwifi.sh）、/sbin/mtwifi_cfg、/sbin/l1util、
           wifi-scripts ucode（/usr/share/ucode/wifi/*）、hostap/wifi-detect、25.12 LuCI mtwifi 专属字段与标题/速率修正
         - 双频 DBDC：MT7916_1_1=rax0(2.4G) / MT7916_1_2=ra0(5G)；默认含 5G STA 中继（YH_5G → apcli0 → br-lan），
-          中继模式 br-lan=192.168.6.3（保留 192.168.20.1/24 管理地址），DHCP 由上游下发
+          中继模式 br-lan=192.168.6.3（保留 192.168.1.1/24 管理地址），DHCP 由上游下发
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
         - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
@@ -557,7 +588,13 @@ jobs:
         刷写（设备已在跑 ZWRT 时，不用 TTL）：
         `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
 
-        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.20.1，root 无密码。
+        修复（2026-12-20）：
+        - 默认 LAN IP 192.168.1.1/24（首次刷机与 sysupgrade 保留配置后都由 uci-defaults 统一为 192.168.1.1）
+        - 补 /lib/libkvcutil.so.1 软链（mtwifi_cfg 依赖 datconf.so 必须的 soname，缺了刷机后无线全无）
+        - 换回完整 libiwinfo.so.20230701(含 wext) + rpcd iwinfo.so：LuCI 无线页恢复信道/速率/信号/加密/客户端显示
+        - netifd utils.uc handler_load 稳健化：修复开机偶发读不到 mtwifi.sh dump 导致无线不启动
+
+        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.1.1，root 无密码。
         EOF
         echo "status=success" >> $GITHUB_OUTPUT
 
