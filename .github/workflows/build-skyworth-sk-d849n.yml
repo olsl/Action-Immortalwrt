@@ -461,7 +461,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: openwrt/dl
-        key: dl-${{ hashFiles('skyworth-sk-d849n.config', '.github/workflows/build-skyworth-sk-d849n.yml', 'cm-overlay/**', 'files/**') }}
+        key: dl-${{ hashFiles('skyworth-sk-d849n.config', '.github/workflows/build-skyworth-sk-d849n.yml', 'cm-overlay/**') }}
         restore-keys: |
           dl-
 
