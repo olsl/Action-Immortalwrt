@@ -27,11 +27,14 @@ esac
 
 [ "$(uci -q get network.lan.proto)" = "static" ] || exit 0
 
+# delete first: works whether preserved config has option or list ipaddr
+uci -q delete network.lan.ipaddr
 uci -q set network.lan.ipaddr='192.168.1.1'
 uci -q set network.lan.netmask='255.255.255.0'
 
 uci -q set dhcp.lan.dhcpv4='server'
 uci -q delete dhcp.lan.ignore
+uci -q delete dhcp.lan.dhcpv6
 
 uci -q commit network
 uci -q commit dhcp

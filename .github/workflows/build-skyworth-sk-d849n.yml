@@ -367,25 +367,44 @@ jobs:
           || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
         echo "OK   EEPROM 尺寸与魔数校验通过"
 
-        # 默认配置：双频 DBDC + 5G STA 中继（apcli0 通过 network lan 由 netifd 桥入 br-lan）
+        # 默认配置与真机验证一致的可用状态：双频 DBDC AP（2.4G auto/HE40，5G ch44/HE80），
+        # 不预置 STA 中继（避免旧 wifinet2 误连邻居）；LAN 192.168.1.1 + DHCPv4 server
         grep -q "config wifi-device 'MT7916_1_1'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 MT7916_1_1" >&2; exit 1; }
         grep -q "config wifi-device 'MT7916_1_2'" files/etc/config/wireless \
           || { echo "FATAL: 默认 wireless 缺 MT7916_1_2" >&2; exit 1; }
-        grep -q "config wifi-iface 'wifinet2'" files/etc/config/wireless \
-          || { echo "FATAL: 默认 wireless 缺 STA 中继 wifinet2" >&2; exit 1; }
-        grep -q "option network 'wwan'" files/etc/config/wireless \
-          || { echo "FATAL: 默认 wireless 缺 STA network wwan 绑定" >&2; exit 1; }
-        grep -q "list ipaddr '192.168.1.1/24'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 缺 LAN 192.168.1.1/24" >&2; exit 1; }
+        grep -q "option htmode 'HE40'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 2.4G 不是 HE40" >&2; exit 1; }
+        grep -q "option htmode 'HE80'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 5G 不是 HE80" >&2; exit 1; }
+        ! grep -q "config wifi-iface 'wifinet2'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 仍残留旧 STA 中继 wifinet2" >&2; exit 1; }
+        ! grep -q "YH_5G" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 仍残留旧中继 SSID YH_5G" >&2; exit 1; }
+        grep -q "option ipaddr '192.168.1.1'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺 LAN 192.168.1.1" >&2; exit 1; }
         ! grep -q "192.168.20.1" files/etc/config/network \
           || { echo "FATAL: 默认 network 仍残留旧地址 192.168.20.1" >&2; exit 1; }
+        ! grep -q "config interface 'wwan'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 仍残留 wwan 接口" >&2; exit 1; }
+        grep -q "option dhcpv4 'server'" files/etc/config/dhcp \
+          || { echo "FATAL: 默认 dhcp 缺 LAN DHCPv4 server" >&2; exit 1; }
+        ! grep -q "option dhcpv4 'disabled'" files/etc/config/dhcp \
+          || { echo "FATAL: 默认 dhcp 仍禁用 LAN DHCPv4" >&2; exit 1; }
+        ! sed -n "/config dhcp 'lan'/,/^$/p" files/etc/config/dhcp | grep -q "option ignore" \
+          || { echo "FATAL: 默认 dhcp lan 仍 ignore" >&2; exit 1; }
         grep -q "network.lan.ipaddr='192.168.1.1'" target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
           || { echo "FATAL: uci-defaults 未把 LAN 固定为 192.168.1.1（sysupgrade 后 IP 会不对）" >&2; exit 1; }
-        grep -q "config interface 'wwan'" files/etc/config/network \
-          || { echo "FATAL: 默认 network 缺 wwan dhcp 接口" >&2; exit 1; }
-        grep -q "option ignore '1'" files/etc/config/dhcp \
-          || { echo "FATAL: 默认 dhcp 缺 lan ignore" >&2; exit 1; }
+        grep -q "dhcp.lan.dhcpv4='server'" target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
+          || { echo "FATAL: uci-defaults 未打开 LAN DHCPv4" >&2; exit 1; }
+        grep -q 'dats.HT_BSSCoexistence = 0' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 HT_BSSCoexistence 默认 0 修复" >&2; exit 1; }
+        grep -q 'cfg.config.band == "2g"' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 HT_BSSCoexistence 仅 2.4G 条件" >&2; exit 1; }
+        ! grep -q "ApCliEnable=1" files/etc/wireless/mt7916/DBDC_card0.dat \
+          || { echo "FATAL: DBDC_card0.dat 仍残留 STA ApCliEnable=1" >&2; exit 1; }
+        ! grep -q "YH_5G" files/etc/wireless/mt7916/DBDC_card0.dat \
+          || { echo "FATAL: DBDC_card0.dat 仍残留 YH_5G" >&2; exit 1; }
         echo "OK   方案甲文件与默认配置自检通过"
 
     - name: Defconfig and verify
@@ -586,8 +605,9 @@ jobs:
         - 无线用户态（方案甲）：整套移植自 6.2（KST-WF3000A / ImmortalWrt 24.10）的 mtwifi-cfg 栈：
           netifd 无线框架（/lib/netifd/wireless.uc + /lib/netifd/wireless/mtwifi.sh）、/sbin/mtwifi_cfg、/sbin/l1util、
           wifi-scripts ucode（/usr/share/ucode/wifi/*）、hostap/wifi-detect、25.12 LuCI mtwifi 专属字段与标题/速率修正
-        - 双频 DBDC：MT7916_1_1=rax0(2.4G) / MT7916_1_2=ra0(5G)；默认含 5G STA 中继（YH_5G → apcli0 → br-lan），
-          中继模式 br-lan=192.168.6.3（保留 192.168.1.1/24 管理地址），DHCP 由上游下发
+        - 双频 DBDC：MT7916_1_1=rax0(2.4G, 自动信道/HE40) / MT7916_1_2=ra0(5G, ch44/HE80)；默认双频 AP（不预置 STA 中继），
+          LuCI 无线编辑界面模式/宽度与 6.2 一致（2.4G: N/AX, 20/40MHz；5G: AC/AX, 20/40/80/160MHz），无频段下拉
+        - 默认 LAN=192.168.1.1/24 且开启 DHCPv4 server（192.168.1.100-249）
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
         - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
@@ -597,10 +617,13 @@ jobs:
         `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
 
         修复（2026-12-20）：
-        - 默认 LAN IP 192.168.1.1/24（首次刷机与 sysupgrade 保留配置后都由 uci-defaults 统一为 192.168.1.1）
+        - 默认 LAN IP 192.168.1.1/24 + DHCPv4 server（首次刷机与 sysupgrade 保留配置后都由 uci-defaults 统一）
+        - 默认无线配置与验证通过的真机一致：2.4G auto/HE40 + 5G ch44/HE80，双频 AP；清理旧 STA 中继 wifinet2/YH_5G 与 wwan 残留
         - 补 /lib/libkvcutil.so.1 软链（mtwifi_cfg 依赖 datconf.so 必须的 soname，缺了刷机后无线全无）
         - 换回完整 libiwinfo.so.20230701(含 wext) + rpcd iwinfo.so：LuCI 无线页恢复信道/速率/信号/加密/客户端显示
         - netifd utils.uc handler_load 稳健化：修复开机偶发读不到 mtwifi.sh dump 导致无线不启动
+        - mtwifi_cfg 修复 2.4G 40MHz 回落（HT_BSSCoexistence 默认 0，仅 2.4G 无 noscan 时置 1）并交叉同步 VHT_BW/DBDC_card0.dat
+        - LuCI：强制 hostapd/wpasupplicant 11ac/11ax 特性；mtwifi 模式列表按频段收紧（2.4G N/AX、5G AC/AX）；去除无线编辑界面频段项
 
         救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.1.1，root 无密码。
         EOF
