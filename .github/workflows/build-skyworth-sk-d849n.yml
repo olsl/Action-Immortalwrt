@@ -515,6 +515,21 @@ jobs:
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
+    - name: Build whole-UBI image (stock shell direct flash)
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        cd openwrt
+        IMG=$(ls bin/targets/*/*/*-squashfs-sysupgrade.bin 2>/dev/null | head -1)
+        [ -n "$IMG" ] || { echo "::error::没有 sysupgrade 包，无法生成整块 UBI"; exit 1; }
+        BD=$(tar tf "$IMG" | grep -m1 '^sysupgrade-[^/]*/$'); BD=${BD%/}
+        OUT="$(dirname "$IMG")/$(basename "$IMG" -squashfs-sysupgrade.bin)-rootfs.ubi"
+        TMP=$(mktemp -d)
+        tar xOf "$IMG" "$BD/root" > "$TMP/root.squashfs"
+        ls -l "$TMP/root.squashfs"
+        sh target/linux/zte/scripts/d849n-mkubi.sh "$PWD/staging_dir/host" "$TMP/root.squashfs" "$OUT" 0x9c00000 0x20000 2048
+        ls -lh "$OUT"
+        echo "UBI_IMG=$OUT" >> "$GITHUB_ENV"
+
     - name: Verify single-slot packaging (0x99999999 kernel slot)
       if: steps.compile.outputs.status == 'success' && !cancelled()
       run: |
@@ -524,76 +539,92 @@ jobs:
         [ -n "$IMG" ] || { echo "::error::没有产出 sysupgrade 包"; exit 1; }
         BD=$(tar tf "$IMG" | grep -m1 '^sysupgrade-[^/]*/$'); BD=${BD%/}
         echo "board dir: $BD"
-        [ -n "$BD" ] || { echo "::error::sysupgrade 包里没有 sysupgrade-<board>/ 目录（不是 tar 包？）"; exit 1; }
 
-        echo "--- 1) 内核必须是带 0x99999999 槽头的 pure-FIT ---"
+        cat > /tmp/gate.py <<'PYEOF'
+        import struct, sys
+
+        def types_of(fit):
+            h = struct.unpack('>9I', fit[4:40])
+            off_s, off_str, sz_str, sz_st = h[1], h[2], h[7], h[8]
+            st = fit[off_s:off_s + sz_st]; sb = fit[off_str:off_str + sz_str]
+            types, p = [], 0
+            while p + 4 <= len(st):
+                tok = struct.unpack('>I', st[p:p + 4])[0]; p += 4
+                if tok == 1:
+                    p = (st.index(b'\0', p) + 4) & ~3
+                elif tok == 2:
+                    pass
+                elif tok == 9:
+                    break
+                elif tok == 3:
+                    ln, noff = struct.unpack('>II', st[p:p + 8]); p += 8
+                    v = st[p:p + ln]; p = (p + ln + 3) & ~3
+                    e = sb.index(b'\0', noff)
+                    if sb[noff:e] == b'type':
+                        types.append(v.rstrip(b'\0').decode())
+                elif tok == 4:
+                    p = (p + 3) & ~3
+                else:
+                    break
+            return types
+
+        def load(path):
+            d = open(path, 'rb').read()
+            if d[:16] == bytes.fromhex('999999994444444455555555aaaaaaaa'):
+                n = struct.unpack('<I', d[0x58:0x5c])[0]
+                return d[0x1e0:0x1e0 + n], True
+            return d, False
+
+        mode, path = sys.argv[1], sys.argv[2]
+
+        if mode == 'ubi':
+            blob = open(path, 'rb').read()
+            magic = blob[:4] == b'UBI#'
+            r1 = b'rootfs\x00' in blob
+            r2 = b'rootfs_data\x00' in blob
+            print("UBI magic=%s rootfs卷=%s rootfs_data卷=%s 大小=%d" % (blob[:4].decode('latin1'), r1, r2, len(blob)))
+            sys.exit(0 if (magic and r1 and r2) else 1)
+
+        fit, wrapped = load(path)
+        if fit[:4] != b'\xd0\x0d\xfe\xed':
+            print("ERR: 不是有效 FIT (%s)" % fit[:4].hex()); sys.exit(2)
+        t = types_of(fit)
+        rd = 'ramdisk' in t
+        print("%s: 槽头=%s FIT=%d字节 节点=%s 含ramdisk=%s" %
+              (path.split('/')[-1], "有" if wrapped else "无", len(fit), t, "是" if rd else "否"))
+        if mode == 'kernel':
+            sys.exit(0 if (wrapped and not rd) else 1)
+        if mode == 'initramfs':
+            sys.exit(0 if (wrapped and rd) else 1)
+        sys.exit(2)
+        PYEOF
+
+        echo "--- 1) 正式内核：必须带 0x99999999 槽头，且不含 ramdisk ---"
         tar xOf "$IMG" "$BD/kernel" > /tmp/slot_kernel.bin
         ls -l /tmp/slot_kernel.bin
-        MAGIC=$(dd if=/tmp/slot_kernel.bin bs=16 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
-        echo "kernel magic: $MAGIC"
-        [ "$MAGIC" = "999999994444444455555555aaaaaaaa" ] || {
-          echo "::error::内核没有 0x99999999 槽头 —— stock zxboot 不认，刷了必回原厂"; exit 1; }
-        echo "槽头 OK"
+        python3 /tmp/gate.py kernel /tmp/slot_kernel.bin || {
+          echo "::error::正式内核不合格：要么没槽头（zxboot 不认→回原厂），要么带了 ramdisk（会永远停在内存模式）"; exit 1; }
 
-        echo "--- 2) 槽包内必须是纯内核 FIT（无 ramdisk），否则自动挂 UBI 根会被跳过 ---"
-        python3 - <<'PY'
-        import struct, sys
-        d = open('/tmp/slot_kernel.bin','rb').read()
-        if d[:4] == b'\x99\x99\x99\x99':
-            fitlen = struct.unpack('<I', d[0x58:0x5c])[0]
-            fit = d[0x1e0:0x1e0+fitlen]
-        else:
-            fit = d
-        if fit[:4] != b'\xd0\x0d\xfe\xed':
-            print("::error::槽包内部不是有效 FIT (magic=%s)" % fit[:4].hex()); sys.exit(1)
-        # 粗查：属性名里出现 ramdisk/initrd 即判定带了 ramdisk
-        bad = [k for k in (b'ramdisk', b'initrd') if k in fit[:0x20000]]
-        print("FIT size=%d  含 ramdisk/initrd: %s" % (len(fit), bad or '否'))
-        if bad:
-            print("::error::内核带了 ramdisk —— 内核补丁会判定 initrd_boot 并跳过自动挂根，只能进内存模式"); sys.exit(1)
-        PY
-        echo "pure-FIT OK"
-
-        echo "--- 3) rootfs 必须是 squashfs ---"
+        echo "--- 2) rootfs 必须是 squashfs ---"
         RMAGIC=$(tar xOf "$IMG" "$BD/root" 2>/dev/null | head -c 4 | hexdump -v -e '1/1 "%02x"')
         echo "root magic: $RMAGIC (squashfs=68737173)"
         [ "$RMAGIC" = "68737173" ] || { echo "::error::rootfs 不是 squashfs"; exit 1; }
-        echo "--- 1b) 内存引导包必须带槽头、且必须含 ramdisk（与 flash 内核相反）---"
-        INIT=$(ls bin/targets/*/*/*-initramfs*.itb bin/targets/*/*/*-initramfs*.bin 2>/dev/null | head -1)
-        if [ -n "$INIT" ]; then
-          ls -l "$INIT"
-          IMAGIC=$(dd if="$INIT" bs=16 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
-          echo "initramfs magic: $IMAGIC"
-          [ "$IMAGIC" = "999999994444444455555555aaaaaaaa" ] \
-            && echo "内存引导包槽头 OK" \
-            || { echo "::error::内存引导包没槽头，写 kernel1 不会启动"; exit 1; }
-          if ! python3 - "$INIT" <<'PY'
-        import struct, sys
-        d = open(sys.argv[1], 'rb').read()
-        fit = d[0x1e0:0x1e0+struct.unpack('<I', d[0x58:0x5c])[0]] if d[:4] == b'\x99\x99\x99\x99' else d
-        # FDT 结构块未压缩，节点名/属性名可直接搜
-        has_rd = b'ramdisk' in fit[:0x40000] or b'initrd' in fit[:0x40000]
-        print("内存包 FIT %d 字节，含 ramdisk: %s" % (len(fit), "是" if has_rd else "否"))
-        sys.exit(0 if has_rd else 1)
-        PY
-          then echo "::error::内存引导包里没有 ramdisk，with-initrd 没生效，进去也是空壳"; exit 1
-          fi
-        else
-          echo "::error::没有产出 initramfs 引导包（CONFIG_TARGET_ROOTFS_INITRAMFS 没生效？）"; exit 1
-        fi
 
-        echo "--- 4) 整块 UBI 镜像（原厂 shell 用 nandwrite 直接写，无需内存系统）---"
-        UBI=$(ls bin/targets/*/*/*-rootfs.ubi 2>/dev/null | head -1)
-        if [ -n "$UBI" ]; then
-          ls -lh "$UBI"
-          UMAGIC=$(dd if="$UBI" bs=4 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
-          echo "ubi magic: $UMAGIC (UBI#=55424923)"
-          [ "$UMAGIC" = "55424923" ] && echo "整块 UBI 镜像 OK" \
-            || echo "::warning::整块 UBI 镜像 magic 异常($UMAGIC)，别拿它直刷"
-        else
-          echo "::warning::没有 rootfs.ubi 产物（原厂直刷路径不可用，仍可走内存引导）"
-        fi
-        echo "单槽打包校验全部通过 (OK)"
+        echo "--- 3) 内存引导包：必须带槽头，且必须带 ramdisk ---"
+        INIT=$(ls bin/targets/*/*/*-initramfs*.itb bin/targets/*/*/*-initramfs*.bin 2>/dev/null | head -1)
+        [ -n "$INIT" ] || { echo "::error::没有 initramfs 产物（CONFIG_TARGET_ROOTFS_INITRAMFS 没生效？）"; exit 1; }
+        ls -lh "$INIT"
+        python3 /tmp/gate.py initramfs "$INIT" || {
+          echo "::error::内存引导包不合格：要么没槽头（写 kernel1 不启动），要么没 ramdisk（进去是空壳）"; exit 1; }
+
+        echo "--- 4) 整块 UBI 镜像（原厂 shell 直刷）---"
+        UBI="${UBI_IMG:-}"
+        [ -n "$UBI" ] && [ -f "$UBI" ] || UBI=$(ls bin/targets/*/*/*-rootfs.ubi 2>/dev/null | head -1)
+        [ -n "$UBI" ] && [ -f "$UBI" ] || { echo "::error::没有 rootfs.ubi 产物"; exit 1; }
+        ls -lh "$UBI"
+        python3 /tmp/gate.py ubi "$UBI" || { echo "::error::整块 UBI 镜像不合格，别拿它直刷"; exit 1; }
+
+        echo "=== 全部闸门通过 ==="
 
     - name: Verify closed-source wifi landed in the image
       if: steps.compile.outputs.status == 'success' && !cancelled()

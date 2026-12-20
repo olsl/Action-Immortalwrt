@@ -35,7 +35,10 @@ LEB=$(( PEB - 2 * PAGE ))
 # 预留：2 个 layout 卷 + 坏块/磨损均衡冗余；只声明 90% 容量，避免内核 attach 时
 # 判定“卷超过可用空间”直接失败（宁可少几 MB，也不能开不了机）
 BUDGET=$(( (TOTAL_PEBS - 2) * 90 / 100 ))
-ROOTFS_LEBS=$(( (30 * 1024 * 1024 + LEB - 1) / LEB ))
+# rootfs 卷大小必须按 LEB 对齐（ubinize 硬要求），且要能装下实际 squashfs
+ROOTFS_SZ=$(stat -c%s "$ROOTFS")
+ROOTFS_LEBS=$(( (ROOTFS_SZ + LEB - 1) / LEB ))
+ROOTFS_VOLSZ=$(( ROOTFS_LEBS * LEB ))
 DATA_LEBS=$(( BUDGET - ROOTFS_LEBS ))
 [ "$DATA_LEBS" -gt 0 ] || { echo "ERR: 分区太小" >&2; exit 1; }
 
@@ -51,7 +54,7 @@ image=$ROOTFS
 vol_id=0
 vol_type=dynamic
 vol_name=rootfs
-vol_size=30MiB
+vol_size=$ROOTFS_VOLSZ
 
 [rootfs_data]
 mode=ubi
@@ -65,7 +68,7 @@ CFGEOF
 echo "=== 生成整块 UBI 镜像 ==="
 echo "  分区 $PART  PEB $PEB  页 $PAGE  LEB $LEB"
 echo "  总 PEB $TOTAL_PEBS  预算 $BUDGET LEB"
-echo "  rootfs      $ROOTFS_LEBS LEB (30 MiB)"
+echo "  rootfs      $ROOTFS_LEBS LEB ($(( ROOTFS_VOLSZ / 1024 / 1024 )) MiB, 实际 squashfs $(( ROOTFS_SZ / 1024 / 1024 )) MiB)"
 echo "  rootfs_data $DATA_LEBS LEB ($(( DATA_SIZE / 1024 / 1024 )) MiB)"
 
 "$UBINIZE" -o "$OUT" -m "$PAGE" -p "$PEB" -s 512 -O "$PAGE" -v "$CFG" >/dev/null
