@@ -5,8 +5,10 @@
 #       242-pci-zx279133-pcie 与 pinctrl 110 —— 闭源 mtwifi 也必须有 PCIe 才看得见卡）
 # 无线：MTK 闭源 mtwifi（kmod-zte-mt7916-mtwifi，从历史提交 b9c57c7ded43 恢复）
 #       + 本机校准优先、内置默认校准兜底
-# 分区：无损双系统 —— 原厂分区全部只读保留，只写 kernel1 (32M@0x2200000)
-#       与 plugin_data UBI (96M@0x9c00000)
+# 分区：单槽共享 UBI —— 原厂分区只读保留，只写 kernel1 (32M@0x2200000) 与
+#       一块 156M 合并 UBI (osgi0+osgi1+plugin_data, 0x06000000..0x0fc00000)
+# 打包：Device/zte-xgpon-onu-zxboot-ubi —— 内核自动封 0x99999999 槽头（pure-FIT，
+#       无 ramdisk），sysupgrade tar 里既是 stock zxboot 认的槽包，也能直接 sysupgrade
 #
 name: Build SK-D849N CM (ZX279133) ZWRT mtwifi
 
@@ -199,7 +201,7 @@ jobs:
           target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
-        echo "=== 分区表关键项（kernel1 32M@0x2200000 / ubi 96M@0x9c00000 / wlan+awifi 只读）==="
+        echo "=== 分区表关键项（kernel1 32M@0x2200000 / ubi 156M@0x6000000 合并 / wlan+awifi 只读）==="
         grep -nE 'label = "(kernel|ubi|wlan|awifi|kernel0)"|reg = <0x09c00000|reg = <0x02200000' \
              target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts
 
@@ -513,6 +515,51 @@ jobs:
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
+    - name: Verify single-slot packaging (0x99999999 kernel slot)
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        cd openwrt
+        IMG=$(ls bin/targets/*/*/*-squashfs-sysupgrade.bin bin/targets/*/*/*-sysupgrade.bin 2>/dev/null | head -1)
+        echo "sysupgrade 包: $IMG"
+        [ -n "$IMG" ] || { echo "::error::没有产出 sysupgrade 包"; exit 1; }
+        BD=$(tar tf "$IMG" | grep -m1 '^sysupgrade-[^/]*/$'); BD=${BD%/}
+        echo "board dir: $BD"
+        [ -n "$BD" ] || { echo "::error::sysupgrade 包里没有 sysupgrade-<board>/ 目录（不是 tar 包？）"; exit 1; }
+
+        echo "--- 1) 内核必须是带 0x99999999 槽头的 pure-FIT ---"
+        tar xOf "$IMG" "$BD/kernel" > /tmp/slot_kernel.bin
+        ls -l /tmp/slot_kernel.bin
+        MAGIC=$(dd if=/tmp/slot_kernel.bin bs=16 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+        echo "kernel magic: $MAGIC"
+        [ "$MAGIC" = "999999994444444455555555aaaaaaaa" ] || {
+          echo "::error::内核没有 0x99999999 槽头 —— stock zxboot 不认，刷了必回原厂"; exit 1; }
+        echo "槽头 OK"
+
+        echo "--- 2) 槽包内必须是纯内核 FIT（无 ramdisk），否则自动挂 UBI 根会被跳过 ---"
+        python3 - <<'PY'
+        import struct, sys
+        d = open('/tmp/slot_kernel.bin','rb').read()
+        if d[:4] == b'\x99\x99\x99\x99':
+            fitlen = struct.unpack('<I', d[0x58:0x5c])[0]
+            fit = d[0x1e0:0x1e0+fitlen]
+        else:
+            fit = d
+        if fit[:4] != b'\xd0\x0d\xfe\xed':
+            print("::error::槽包内部不是有效 FIT (magic=%s)" % fit[:4].hex()); sys.exit(1)
+        # 粗查：属性名里出现 ramdisk/initrd 即判定带了 ramdisk
+        bad = [k for k in (b'ramdisk', b'initrd') if k in fit[:0x20000]]
+        print("FIT size=%d  含 ramdisk/initrd: %s" % (len(fit), bad or '否'))
+        if bad:
+            print("::error::内核带了 ramdisk —— 内核补丁会判定 initrd_boot 并跳过自动挂根，只能进内存模式"); sys.exit(1)
+        PY
+        echo "pure-FIT OK"
+
+        echo "--- 3) rootfs 必须是 squashfs ---"
+        RMAGIC=$(tar xOf "$IMG" "$BD/root" 2>/dev/null | head -c 4 | hexdump -v -e '1/1 "%02x"')
+        echo "root magic: $RMAGIC (squashfs=68737173)"
+        [ "$RMAGIC" = "68737173" ] || { echo "::error::rootfs 不是 squashfs"; exit 1; }
+        echo "单槽打包校验全部通过 (OK)"
+
     - name: Verify closed-source wifi landed in the image
       if: steps.compile.outputs.status == 'success' && !cancelled()
       run: |
@@ -641,8 +688,9 @@ jobs:
         - 默认 LAN=192.168.1.1/24 且开启 DHCPv4 server（192.168.1.100-249）
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
-        - 分区：无损双系统，原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/osgi/awifi 全只读保留
-        - 只写 kernel1 (32M@0x2200000) 与 plugin_data UBI (96M@0x9c00000)
+        - 分区：**单槽（single-slot）**——原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/awifi 全只读保留
+        - 只写 kernel1 (32M@0x2200000) 与一块 **156M 合并 UBI**（osgi0+osgi1+plugin_data 物理连续区，0x06000000..0x0fc00000）
+        - 内核自带 **0x99999999 槽头**（pure-FIT，无 ramdisk）——这是 stock zxboot 唯一认的格式，刷完直接自启动
 
         刷写（设备已在跑 ZWRT 时，不用 TTL）：
         `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`

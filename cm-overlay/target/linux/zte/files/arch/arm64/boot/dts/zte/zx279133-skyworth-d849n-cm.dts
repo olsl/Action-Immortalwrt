@@ -299,23 +299,16 @@
 				read-only;
 			};
 
+			/*
+			 * 单槽布局：osgi0(0x06000000/30M) + osgi1(0x07e00000/30M) +
+			 * plugin_data(0x09c00000/96M) 三块物理连续，合并成一个 156M 的
+			 * 动态 UBI 系统盘（ubi0:rootfs + ubi0:rootfs_data）。
+			 * 内核走上面的 kernel 槽（原厂 kernel1），不占这里。
+			 */
 			partition@6000000 {
-				label = "osgi0";
-				reg = <0x06000000 0x01e00000>;
-				read-only;
-			};
-
-			partition@7e00000 {
-				label = "osgi1";
-				reg = <0x07e00000 0x01e00000>;
-				read-only;
-			};
-
-			/* Stock plugin_data (96 MiB) repurposed as dynamic UBI */
-			partition@9c00000 {
 				compatible = "linux,ubi";
 				label = "ubi";
-				reg = <0x09c00000 0x06000000>;
+				reg = <0x06000000 0x09c00000>;
 			};
 
 			partition@fc00000 {
