@@ -303,6 +303,24 @@ jobs:
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
 
+        # 关键脚本可执行位（缺 +x 时 netifd 调 /sbin/mtwifi_cfg 会 Permission denied，
+        # LuCI 上保存并应用中继/无线不生效；git 100755 + 上方 chmod 双重保证，这里硬校验）
+        for x in \
+          files/sbin/wifi \
+          files/sbin/mtwifi_cfg \
+          files/sbin/l1util \
+          files/lib/netifd/netifd-wireless.sh \
+          files/lib/netifd/wireless/mtwifi.sh \
+          files/lib/netifd/wireless/mac80211.sh \
+          files/lib/netifd/hostapd.sh \
+          files/lib/wifi/mtwifi.sh \
+          files/lib/preinit/81_zte_mtwifi_caldata \
+          files/usr/bin/iwinfo \
+          files/usr/bin/kvcedit ; do
+          [ -x "$x" ] || { echo "FATAL: $x 缺执行位（chmod +x 未生效，刷机后无线配置不生效）" >&2; exit 1; }
+        done
+        echo "关键脚本执行位 +x (OK)"
+
         # 旧路线残留不能混进来（否则会覆盖/顶掉新栈）
         for old in \
           files/usr/share/rpcd/ucode/netifd-wireless-compat \
@@ -564,6 +582,19 @@ jobs:
           exit 1
         fi
         echo "全部关键包已进镜像 (OK)"
+
+        echo ""
+        echo "=== 镜像 rootfs 关键脚本执行位校验（防止 /sbin/mtwifi_cfg 变成 644 导致 LuCI 配置不生效）==="
+        ROOTFS_CFG=$(find build_dir -path '*/root-*/sbin/mtwifi_cfg' 2>/dev/null | head -1)
+        if [ -n "$ROOTFS_CFG" ]; then
+          RF=$(dirname "$(dirname "$ROOTFS_CFG")")
+          echo "  rootfs: $RF"
+          for f in sbin/mtwifi_cfg sbin/wifi sbin/l1util lib/netifd/wireless/mtwifi.sh lib/netifd/netifd-wireless.sh; do
+            [ -x "$RF/$f" ] && echo "  +x $f (OK)" || { echo "::error::镜像 rootfs 中 /$f 缺少执行位（刷机后无线/中继配置不会生效）" >&2; exit 1; }
+          done
+        else
+          echo "  WARN: 未在 build_dir 找到已装配 rootfs 的 sbin/mtwifi_cfg，跳过权限校验"
+        fi
 
     - name: Check space usage
       if: (!cancelled())
