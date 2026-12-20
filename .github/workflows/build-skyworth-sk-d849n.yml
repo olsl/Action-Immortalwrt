@@ -285,6 +285,7 @@ jobs:
           files/usr/lib/libiwinfo.so.20230701 \
           files/usr/lib/rpcd/iwinfo.so \
           files/lib/netifd/utils.uc \
+          files/usr/share/rpcd/ucode/luci \
           files/lib/libkvcutil.so.1.0.0.0 \
           files/lib/preinit/81_zte_mtwifi_caldata \
           files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin \
@@ -331,6 +332,13 @@ jobs:
         # 4) netifd handler_load 稳健版：原版用 mkstemp+system 重定向偶发读不到 dump，导致 mtwifi handler 未注册、无线空
         grep -q 'readfile(tmp)' files/lib/netifd/utils.uc && grep -q 'netifd-.*dump' files/lib/netifd/utils.uc \
           || { echo "FATAL: files/lib/netifd/utils.uc 不是稳健版 handler_load" >&2; exit 1; }
+        # 5) LuCI 无线编辑界面 Mode/Width 与 6.2 一致 + 去掉 Band(频段)选择项
+        grep -q "result.hostapd\['11ac'\] = true" files/usr/share/rpcd/ucode/luci \
+          || { echo "FATAL: files/usr/share/rpcd/ucode/luci 缺 hostapd 11ac/11ax 强制补丁" >&2; exit 1; }
+        grep -q "\['ac','ax'\]:\['n','ax'\]" files/www/luci-static/resources/network.js \
+          || { echo "FATAL: network.js mtwifi getHWModes 模式列表未按频段收紧(5G ac/ax, 2.4G n/ax)" >&2; exit 1; }
+        grep -q "'type':'hidden','class':'band'" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js Band 未改为 hidden（编辑界面仍会显示频段选择）" >&2; exit 1; }
 
         # /sbin/wifi 必须是新栈（ubus network.wireless），不是 ZWRT 旧 Lua
         grep -q 'network.wireless' files/sbin/wifi \
