@@ -448,6 +448,18 @@ jobs:
           || { echo "FATAL: DBDC_card0.dat 仍残留 STA ApCliEnable=1" >&2; exit 1; }
         ! grep -q "YH_5G" files/etc/wireless/mt7916/DBDC_card0.dat \
           || { echo "FATAL: DBDC_card0.dat 仍残留 YH_5G" >&2; exit 1; }
+        grep -q 'AutoChannelSkipList = acs_skip_list' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 channel=auto 的 ACS 跳过表（2.4G 会选到 12/13）" >&2; exit 1; }
+        grep -q 'return "12;13;"' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 的 2.4G ACS 跳过表丢失" >&2; exit 1; }
+        grep -q 'acs_pinned_channel' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 5G 160M 主信道钉定（会落到 DFS 信道）" >&2; exit 1; }
+        if command -v luac >/dev/null 2>&1; then
+          luac -p files/sbin/mtwifi_cfg || { echo "FATAL: mtwifi_cfg Lua 语法错误" >&2; exit 1; }
+          echo "OK   mtwifi_cfg Lua 语法通过"
+        else
+          echo "WARN 无 luac，跳过 mtwifi_cfg 语法检查"
+        fi
         echo "OK   方案甲文件与默认配置自检通过"
 
     - name: Defconfig and verify

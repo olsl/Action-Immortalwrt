@@ -558,12 +558,59 @@ function mtwifi_cfg_setup(argv)
         end
     end
 
-    if cfg.config.channel == "auto" then
+    -- channel=auto: the closed-source driver runs its own ACS
+    -- (MTAPAutoSelectChannel + build_acs_scan_ch_list_by_bw) over the whole
+    -- regulatory band, and it lands on edge/DFS channels that clients skip
+    -- during scan: on 2.4G it picked ch12/ch13 (many phones only scan 1-11, so
+    -- the SSID looked "missing" after a reboot), on 5G it picked ch56 (DFS,
+    -- 60s+ CAC before beaconing).  AutoChannelSkipList was never written by
+    -- this script, so ACS had no constraint at all.  Constrain it per
+    -- band/width; an explicitly chosen channel is still honoured as is.
+    local function acs_skip_list(band, htmode)
+        if band == "2g" then
+            -- 12/13: legal in CN but invisible to many clients, and 13+HE40
+            -- is an edge combination.  Keep ACS on 1-11.
+            return "12;13;"
+        end
+        htmode = htmode or "HE80"
+        if htmode == "VHT160" or htmode == "HE160" then
+            -- 160MHz only exists as 36-64 here.  Do NOT skip 52-64: the
+            -- driver derives the ACS scan list's max width from contiguous
+            -- non-skipped channels, so skipping them collapses 160 to 80.
+            return "100;104;108;112;116;120;124;128;132;136;140;144;149;153;157;161;165;"
+        end
+        -- 80MHz: usable non-DFS blocks are 36-48 and 149-161; 20/40MHz: keep
+        -- 36-48 and 149-165.  Skip the DFS range in both cases.
+        return "52;56;60;64;100;104;108;112;116;120;124;128;132;136;140;144;"
+    end
+
+    -- 160MHz on 5G is the one case the driver's ACS cannot handle: the only
+    -- 160MHz block in CN is 36-64 and 52-64 are DFS, so ACS either lands on a
+    -- DFS primary channel (beacons there; many clients skip DFS while
+    -- scanning, which looked like "the 5G SSID is gone"), or - if 52-64 is
+    -- skipped - build_acs_scan_ch_list_by_bw sees only 4 contiguous channels
+    -- and collapses the width to 80MHz.  Pin the primary channel into the
+    -- non-DFS half instead and keep 160MHz.
+    local function acs_pinned_channel(band, htmode)
+        if band == "5g" and (htmode == "VHT160" or htmode == "HE160") then
+            return 44
+        end
+        return nil
+    end
+
+    local _pin = acs_pinned_channel(cfg.config.band, cfg.config.htmode)
+    if cfg.config.channel == "auto" and _pin then
+        dats.AutoChannelSelect = 0
+        dats.Channel = _pin
+        dats.AutoChannelSkipList = ""
+    elseif cfg.config.channel == "auto" then
         dats.AutoChannelSelect = 3
         dats.Channel = 0
+        dats.AutoChannelSkipList = acs_skip_list(cfg.config.band, cfg.config.htmode)
     else
         dats.AutoChannelSelect = 0
         dats.Channel = cfg.config.channel
+        dats.AutoChannelSkipList = ""
     end
 
     local _htmode = cfg.config.htmode or (cfg.config.band == "5g" and "HE80" or "HE20")
