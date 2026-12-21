@@ -95,6 +95,23 @@ jobs:
         echo "=== openclash 包是否存在 ==="
         ls -d package/feeds/openclash/* 2>/dev/null || echo "openclash feed 未装上（会自动跳过该包）"
 
+    - name: Patch LuCI wireless channel list (5G width-aware)
+      run: |
+        cd openwrt
+        JS=feeds/luci/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
+        if [ ! -f "$JS" ]; then
+          echo "::error::luci-mod-network 的 wireless.js 不存在（feeds 结构可能变了）"
+          exit 1
+        fi
+        python3 ../cm-overlay/tools/patch-luci-wireless.py "$JS"
+        if command -v node >/dev/null 2>&1; then
+          node --check "$JS"
+        else
+          echo "node 不可用，跳过语法检查（补丁脚本内部已做括号配平校验）"
+        fi
+        grep -q '_wifiChannels: function' "$JS"
+        echo "LuCI 无线信道列表补丁已应用（5G 按频宽过滤 + 按值保留原选择）"
+
     - name: Restore closed-source mtwifi driver
       run: |
         cd openwrt
