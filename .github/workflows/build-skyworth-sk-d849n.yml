@@ -214,7 +214,8 @@ jobs:
                  target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
                  target/linux/zte/zx279133/base-files/etc/hotplug.d/net/30-sk-d849n-rps \
                  target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata \
-                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzz-sk-d849n-wifi
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzz-sk-d849n-wifi \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/98-sk-d849n-zram
         echo "=== overlay 落地自检 ==="
         for f in \
           target/linux/zte/image/boards/community/skyworth_sk-d849n-cm.mk \
