@@ -358,7 +358,8 @@ jobs:
         [ -x "$SD" ] || { echo "FATAL: 缺停机钩子 $SD 或其执行位" >&2; exit 1; }
         grep -q 'rmmod mt_wifi' "$SD" || { echo "FATAL: 停机钩子没卸载 mt_wifi" >&2; exit 1; }
         grep -q 'ip link set dev' "$SD" || { echo "FATAL: 停机钩子没用 ip link down 触发驱动 close" >&2; exit 1; }
-        if grep -q 'USE_PROCD' "$SD"; then
+        # 只认真正的赋值行；注释里提到 USE_PROCD 是正常的（钩子头部就在警告别写它）
+        if grep -Eq '^[[:space:]]*USE_PROCD=' "$SD"; then
           echo "FATAL: 停机钩子里不能出现 USE_PROCD（\"0\" 也非空，rc.common 会覆盖自定义 stop）" >&2
           exit 1
         fi
