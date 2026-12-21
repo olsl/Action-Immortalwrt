@@ -565,21 +565,6 @@ jobs:
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
-    - name: Build whole-UBI image (stock shell direct flash)
-      if: steps.compile.outputs.status == 'success' && !cancelled()
-      run: |
-        cd openwrt
-        IMG=$(ls bin/targets/*/*/*-squashfs-sysupgrade.bin 2>/dev/null | head -1)
-        [ -n "$IMG" ] || { echo "::error::没有 sysupgrade 包，无法生成整块 UBI"; exit 1; }
-        BD=$(tar tf "$IMG" | grep -m1 '^sysupgrade-[^/]*/$'); BD=${BD%/}
-        OUT="$(dirname "$IMG")/$(basename "$IMG" -squashfs-sysupgrade.bin)-rootfs.ubi"
-        TMP=$(mktemp -d)
-        tar xOf "$IMG" "$BD/root" > "$TMP/root.squashfs"
-        ls -l "$TMP/root.squashfs"
-        sh target/linux/zte/scripts/d849n-mkubi.sh "$PWD/staging_dir/host" "$TMP/root.squashfs" "$OUT" 0xc400000 0x20000 2048
-        ls -lh "$OUT"
-        echo "UBI_IMG=$OUT" >> "$GITHUB_ENV"
-
     - name: Verify single-slot packaging (0x99999999 kernel slot)
       if: steps.compile.outputs.status == 'success' && !cancelled()
       run: |
@@ -666,13 +651,6 @@ jobs:
         ls -lh "$INIT"
         python3 /tmp/gate.py initramfs "$INIT" || {
           echo "::error::内存引导包不合格：要么没槽头（写 kernel1 不启动），要么没 ramdisk（进去是空壳）"; exit 1; }
-
-        echo "--- 4) 整块 UBI 镜像（原厂 shell 直刷）---"
-        UBI="${UBI_IMG:-}"
-        [ -n "$UBI" ] && [ -f "$UBI" ] || UBI=$(ls bin/targets/*/*/*-rootfs.ubi 2>/dev/null | head -1)
-        [ -n "$UBI" ] && [ -f "$UBI" ] || { echo "::error::没有 rootfs.ubi 产物"; exit 1; }
-        ls -lh "$UBI"
-        python3 /tmp/gate.py ubi "$UBI" || { echo "::error::整块 UBI 镜像不合格，别拿它直刷"; exit 1; }
 
         echo "=== 全部闸门通过 ==="
 
@@ -819,12 +797,10 @@ jobs:
         换布局只能：备份 kernel0 → 196M initramfs 写进 kernel1 → others 0x2c='1' 重启 →
         内存系统里整块 ubiformat 196M 盘并写 rootfs/内核槽（刷机工具菜单 4 → 5）。
 
-        刷写（设备还在原厂系统时，不用内存系统）：
-        原厂 shell（U 盘触发 2323）里直接裸写整块 UBI 镜像：
-        `nandwrite -p /dev/mtd<ubi分区> <本包>-rootfs.ubi`
-        再把 others 分区 offset 0x2c 写成 ASCII '1'（走 kernel1），重启即进新系统。
-        注：rootfs.ubi = rootfs(30M squashfs) + rootfs_data(空卷，首挂自动格式化 UBIFS)，
-            容量按 90% 预算声明，首启后可用 ubirmvol/ubimkvol -m 扩到全量。
+        刷写（设备还在原厂系统时）：用下面的 initramfs 包引导进内存系统，
+        在内存系统里 ubiformat 196M 盘并写 rootfs/内核槽（刷机工具菜单 4 → 5）。
+        本版不再产出 -rootfs.ubi（ubinize 对空 rootfs_data 卷报 empty file，
+        原厂 shell 直刷这条路暂时移除，后续再单独做）。
 
         修复（2026-12-20）：
         - 默认 LAN IP 192.168.1.1/24 + DHCPv4 server（首次刷机与 sysupgrade 保留配置后都由 uci-defaults 统一）
@@ -835,7 +811,7 @@ jobs:
         - mtwifi_cfg 修复 2.4G 40MHz 回落（HT_BSSCoexistence 默认 0，仅 2.4G 无 noscan 时置 1）并交叉同步 VHT_BW/DBDC_card0.dat
         - LuCI：强制 hostapd/wpasupplicant 11ac/11ax 特性；mtwifi 模式列表按频段收紧（2.4G N/AX、5G AC/AX）；去除无线编辑界面频段项
 
-        【单槽方案 · 三个产物怎么用】
+        【单槽方案 · 两个产物怎么用】
         1) -squashfs-sysupgrade.bin —— **日常升级**。内核已封 0x99999999 槽头，
            在已有【196M 布局】ZWRT 系统里 `sysupgrade -n` 直接刷；卷建在 196M 跨段 UBI 上。
         2) -initramfs*.itb —— **首次安装 / 救砖引导**（同样封了槽头，可直接写 kernel1）。
@@ -843,9 +819,6 @@ jobs:
                 → 进内存系统（此时 DTS 已是 196M 跨段分区）
                 → 里面 `sysupgrade -n <上面那个 sysupgrade.bin>` 或手建盘
            注意：它的 DTS 与正式固件完全一致，所以"先引导、后建盘"不会出现分区表错位。
-        3) -rootfs.ubi —— **原厂系统直刷**（原厂没有 ubiformat/ubimkvol，只有 nandwrite）：
-           `nandwrite -p /dev/mtd<ubi分区> <本包>-rootfs.ubi` + others 写 '1' 重启。
-
         救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.1.1，root 无密码。
         EOF
         echo "status=success" >> $GITHUB_OUTPUT
