@@ -11,7 +11,8 @@
 #
 # 生成两个卷，与运行时布局一致：
 #   vol_id=0  rootfs       动态卷，放 squashfs（内核靠卷名 "rootfs" 自动 ubiblock 挂根）
-#   vol_id=1  rootfs_data  动态卷，空卷，首次挂载时由内核 UBIFS 自动格式化
+#   vol_id=1  rootfs_data  动态卷，内容是一个「已格式化的空 UBIFS」（mkfs.ubifs 生成），
+#                          首启直接挂上空 overlay，不依赖现场格式化
 #
 # 用法: d849n-mkubi.sh <staging_dir_host> <squashfs> <输出> [分区大小] [PEB] [页大小]
 set -e
@@ -43,8 +44,21 @@ DATA_LEBS=$(( BUDGET - ROOTFS_LEBS ))
 [ "$DATA_LEBS" -gt 0 ] || { echo "ERR: 分区太小" >&2; exit 1; }
 
 DATA_SIZE=$(( DATA_LEBS * LEB ))
+
+# rootfs_data 不能用零长度文件：新版 ubinize 直接判定
+#   error!: empty file "..." referred from section "rootfs_data"
+# 而往里塞垃圾字节又会让首启挂载失败（UBIFS 超级块不对），所以这里先用
+# mkfs.ubifs 造一个「已格式化的空 UBIFS」当卷内容——首启直接挂上空文件系统，
+# 不需要依赖 fstools 现场格式化。
+MKFS="$STAGING/bin/mkfs.ubifs"
+[ -x "$MKFS" ] || MKFS=$(command -v mkfs.ubifs || true)
+[ -x "$MKFS" ] || { echo "ERR: 找不到 mkfs.ubifs（rootfs_data 空卷必须靠它生成）" >&2; exit 1; }
+
+EMPTYDIR=$(mktemp -d)
 EMPTY=$(mktemp)
-: > "$EMPTY"
+# -m 页 -e LEB -c 最大 LEB 数，必须与 ubinize 的几何一致，否则内核挂不上
+"$MKFS" -m "$PAGE" -e "$LEB" -c "$DATA_LEBS" -r "$EMPTYDIR" -o "$EMPTY" >/dev/null
+[ -s "$EMPTY" ] || { echo "ERR: mkfs.ubifs 没生成 rootfs_data 空卷" >&2; exit 1; }
 CFG=$(mktemp)
 
 cat > "$CFG" <<CFGEOF
@@ -72,7 +86,7 @@ echo "  rootfs      $ROOTFS_LEBS LEB ($(( ROOTFS_VOLSZ / 1024 / 1024 )) MiB, 实
 echo "  rootfs_data $DATA_LEBS LEB ($(( DATA_SIZE / 1024 / 1024 )) MiB)"
 
 "$UBINIZE" -o "$OUT" -m "$PAGE" -p "$PEB" -s 512 -O "$PAGE" -v "$CFG" >/dev/null
-rm -f "$CFG" "$EMPTY"
+rm -rf "$CFG" "$EMPTY" "$EMPTYDIR"
 
 MAGIC=$(dd if="$OUT" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
 [ "$MAGIC" = "55424923" ] || { echo "ERR: 输出不是 UBI 镜像 (magic=$MAGIC)" >&2; exit 1; }
