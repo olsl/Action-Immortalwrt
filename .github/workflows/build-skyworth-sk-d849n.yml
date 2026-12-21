@@ -103,7 +103,13 @@ jobs:
           echo "::error::luci-mod-network 的 wireless.js 不存在（feeds 结构可能变了）"
           exit 1
         fi
-        python3 ../cm-overlay/tools/patch-luci-wireless.py "$JS"
+        # 注意：openwrt 是 /workdir/openwrt 的软链，`cd openwrt` 之后 `..` 会落到
+        # /workdir 而不是仓库根，所以补丁脚本必须用 $GITHUB_WORKSPACE 定位
+        PATCH="$GITHUB_WORKSPACE/cm-overlay/tools/patch-luci-wireless.py"
+        [ -f "$PATCH" ] || PATCH="$(cd .. && pwd)/cm-overlay/tools/patch-luci-wireless.py"
+        [ -f "$PATCH" ] || { echo "::error::找不到 patch-luci-wireless.py（GITHUB_WORKSPACE=$GITHUB_WORKSPACE）"; exit 1; }
+        echo "补丁脚本: $PATCH"
+        python3 "$PATCH" "$JS"
         if command -v node >/dev/null 2>&1; then
           node --check "$JS"
         else
