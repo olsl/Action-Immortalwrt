@@ -5,8 +5,9 @@
 #       242-pci-zx279133-pcie 与 pinctrl 110 —— 闭源 mtwifi 也必须有 PCIe 才看得见卡）
 # 无线：MTK 闭源 mtwifi（kmod-zte-mt7916-mtwifi，从历史提交 b9c57c7ded43 恢复）
 #       + 本机校准优先、内置默认校准兜底
-# 分区：单槽共享 UBI —— 原厂分区只读保留，只写 kernel1 (32M@0x2200000) 与
-#       一块 156M 合并 UBI (osgi0+osgi1+plugin_data, 0x06000000..0x0fc00000)
+# 分区：单槽 + 196M 跨段 concat UBI —— 原厂只读分区原位保留，只写
+#       kernel1 (32M@0x2200000) 与 ubiconcat0(32M@0x200000) +
+#       ubiconcat1(164M@0x5c00000) 拼成的 196MiB `linux,ubi`（mtd-concat 驱动）
 # 打包：Device/zte-xgpon-onu-zxboot-ubi —— 内核自动封 0x99999999 槽头（pure-FIT，
 #       无 ramdisk），sysupgrade tar 里既是 stock zxboot 认的槽包，也能直接 sysupgrade
 #
@@ -201,9 +202,14 @@ jobs:
           target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp ; do
           [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
         done
-        echo "=== 分区表关键项（kernel1 32M@0x2200000 / ubi 156M@0x6000000 合并 / wlan+awifi 只读）==="
-        grep -nE 'label = "(kernel|ubi|wlan|awifi|kernel0)"|reg = <0x09c00000|reg = <0x02200000' \
+        echo "=== 分区表关键项（kernel 32M@0x2200000 / ubiconcat0 32M + ubiconcat1 164M = 196M ubi / wlan 只读）==="
+        grep -nE 'label = "(kernel|ubi|ubiconcat0|ubiconcat1|wlan)"|reg = <0x0c400000|reg = <0x0a400000|reg = <0x02200000' \
              target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts
+        grep -q 'compatible = "mtd-concat"' \
+             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d849n-cm.dts \
+          || { echo "FATAL: DTS 里没有 mtd-concat 节点，196M 跨段不会成立" >&2; exit 1; }
+        grep -q '^CONFIG_MTD_OF_CONCAT=y' target/linux/zte/zx279133/config-7.3 \
+          || { echo "FATAL: 内核没开 CONFIG_MTD_OF_CONCAT（mtd-concat 驱动不会编进去）" >&2; exit 1; }
 
         # 关键：feeds install 那一步已经生成过 tmp/.config-target.in，里面没有新设备。
         # 新加的 .mk 不会被当作依赖触发重扫，所以 defconfig 会静默掉回默认设备 sr1010。
@@ -526,7 +532,7 @@ jobs:
         TMP=$(mktemp -d)
         tar xOf "$IMG" "$BD/root" > "$TMP/root.squashfs"
         ls -l "$TMP/root.squashfs"
-        sh target/linux/zte/scripts/d849n-mkubi.sh "$PWD/staging_dir/host" "$TMP/root.squashfs" "$OUT" 0x9c00000 0x20000 2048
+        sh target/linux/zte/scripts/d849n-mkubi.sh "$PWD/staging_dir/host" "$TMP/root.squashfs" "$OUT" 0xc400000 0x20000 2048
         ls -lh "$OUT"
         echo "UBI_IMG=$OUT" >> "$GITHUB_ENV"
 
@@ -754,12 +760,20 @@ jobs:
         - 默认 LAN=192.168.1.1/24 且开启 DHCPv4 server（192.168.1.100-249）
         - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
           并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
-        - 分区：**单槽（single-slot）**——原厂 u-boot/kernel0/others/tags/usercfg/middleware/wlan/phoneapp/awifi 全只读保留
-        - 只写 kernel1 (32M@0x2200000) 与一块 **156M 合并 UBI**（osgi0+osgi1+plugin_data 物理连续区，0x06000000..0x0fc00000）
+        - 分区：**单槽 + 196M 跨段 concat**——u-boot/others/tags/usercfg/middleware/wlan 原位只读保留
+        - 只写 kernel1 (32M@0x2200000) 与一块 **196M 跨段 UBI**：
+          ubiconcat0 32M @0x200000（回收原厂 kernel0）+ ubiconcat1 164M @0x5c00000
+          （phoneapp0/1+osgi0/1+plugin_data+awifi），mtd-concat 拼成 reg <0x0 0xc400000>
+        - 代价：kernel0 报命槽不再存在，回原厂要靠备份的 kernel0 + others 0x2c 写 0 回灌
         - 内核自带 **0x99999999 槽头**（pure-FIT，无 ramdisk）——这是 stock zxboot 唯一认的格式，刷完直接自启动
 
-        刷写（设备已在跑 ZWRT 时，不用 TTL）：
+        刷写（设备已在跑【同一 196M 布局】的 ZWRT 时，不用 TTL）：
         `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
+
+        注意：156M ↔ 196M 布局之间**不能** sysupgrade。sysupgrade 按运行内核的 mtd 表写卷，
+        156M 系统会把 rootfs 写到 0x6000000，而 196M 内核去 0x200000 找 ubi → 起不来。
+        换布局只能：备份 kernel0 → 196M initramfs 写进 kernel1 → others 0x2c='1' 重启 →
+        内存系统里整块 ubiformat 196M 盘并写 rootfs/内核槽（刷机工具菜单 4 → 5）。
 
         刷写（设备还在原厂系统时，不用内存系统）：
         原厂 shell（U 盘触发 2323）里直接裸写整块 UBI 镜像：
@@ -779,10 +793,10 @@ jobs:
 
         【单槽方案 · 三个产物怎么用】
         1) -squashfs-sysupgrade.bin —— **日常升级**。内核已封 0x99999999 槽头，
-           在已有 ZWRT 系统里 `sysupgrade -n` 直接刷；系统盘会自动 ubiformat 成 156M 合并 UBI。
+           在已有【196M 布局】ZWRT 系统里 `sysupgrade -n` 直接刷；卷建在 196M 跨段 UBI 上。
         2) -initramfs*.itb —— **首次安装 / 救砖引导**（同样封了槽头，可直接写 kernel1）。
            流程：nandwrite 写 kernel1 → others offset 0x2c 写 '1' → 重启
-                → 进内存系统（此时 DTS 已是 156M 合并分区）
+                → 进内存系统（此时 DTS 已是 196M 跨段分区）
                 → 里面 `sysupgrade -n <上面那个 sysupgrade.bin>` 或手建盘
            注意：它的 DTS 与正式固件完全一致，所以"先引导、后建盘"不会出现分区表错位。
         3) -rootfs.ubi —— **原厂系统直刷**（原厂没有 ubiformat/ubimkvol，只有 nandwrite）：
