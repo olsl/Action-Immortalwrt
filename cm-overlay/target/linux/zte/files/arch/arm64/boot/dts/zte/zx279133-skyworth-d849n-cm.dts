@@ -3,9 +3,11 @@
  * Device Tree for Skyworth SK-D849N CM (China Mobile GPON/XG-PON ONU + MT7916AN Wi-Fi 6, vid=2)
  *  - SoC:      ZTE ZXIC ZX279133 (dual Cortex-A53 @ 1.0 GHz)
  *  - Memory:   512 MiB DDR3 @ 0x80000000
- *  - Flash:    256 MiB SPI-NAND on &spifc @ 50 MHz (non-destructive dual-boot:
- *              stock boot/kernel0/others/tags/usercfg/middleware/wlan preserved
- *              read-only; kernel1 32M @ 0x2200000 + ubi 96M @ 0x9c00000).
+ *  - Flash:    256 MiB SPI-NAND on &spifc @ 50 MHz (non-destructive single-slot:
+ *              stock boot/others/tags/usercfg/middleware/wlan preserved read-only;
+ *              kernel1 32M @ 0x2200000 + 196M shared UBI concatenated from
+ *              ubiconcat0 32M @ 0x200000 (reclaimed stock kernel0) and
+ *              ubiconcat1 164M @ 0x5c00000 (phoneapp0/1+osgi0/1+plugin_data+awifi)).
  *  - Ethernet: 1x 2.5GbE (Realtek RTL8226/RTL8221B C45 @ MDIO1 PHY 5 -> NPPT)
  *              3x 1GbE   (Internal GE PHY 0xb..0xd @ MDIO0 -> SMAC1..3)
  *  - Optical:  GN28L95 BOSA on &pon_i2c (gpio0.7/0.8), txp=gpio2.2, opsd=gpio2.1.
@@ -37,6 +39,32 @@
 	chosen {
 		stdout-path = "serial0:115200n8";
 		bootargs = "console=ttyAMA0,115200n8";
+	};
+
+	/*
+	 * 196MB 跨段布局（与内核 mtd-concat 驱动配合）：把两块不连续的可回收区
+	 * 拼成一块 196MiB（0x0c400000）共享动态 UBI（ubi0:rootfs + ubi0:rootfs_data）
+	 *  - ubiconcat0:  32MiB @ 0x00200000（回收原厂 kernel0）
+	 *  - ubiconcat1: 164MiB @ 0x05c00000（phoneapp0 + phoneapp1 + osgi0 +
+	 *                 osgi1 + plugin_data + awifi）
+	 * 中间夹着的 kernel1 / others / parameter tags / usercfg / middleware /
+	 * wlan 保持原位（只读），ubiformat 只碰这块 ubi，碰不到它们。
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0c400000>;
+			};
+		};
 	};
 
 	reserved-memory {
@@ -238,17 +266,21 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
-			/* Non-destructive dual-boot layout matching stock SK-D849N SPI-NAND */
+			/* 196M 跨段单槽布局：原厂只读分区原位保留，只动 kernel1 与两段 ubiconcat */
 			partition@0 {
 				label = "u-boot";
 				reg = <0x00000000 0x00200000>;
 				read-only;
 			};
 
-			partition@200000 {
-				label = "kernel0";
+			/*
+			 * 回收原厂 kernel0（32MiB）并入跨段系统盘。
+			 * 原厂内核一旦被 ubiformat 覆盖就没了，回原厂只能靠备份
+			 * + others 0x2c 写 0 + TFTP 回灌；所以刷机前必须先备份它。
+			 */
+			ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
 				reg = <0x00200000 0x02000000>;
-				read-only;
 			};
 
 			/* Stock kernel1 slot used for ZWRT raw FIT kernel */
@@ -287,34 +319,15 @@
 				read-only;
 			};
 
-			partition@5c00000 {
-				label = "phoneapp0";
-				reg = <0x05c00000 0x00200000>;
-				read-only;
-			};
-
-			partition@5e00000 {
-				label = "phoneapp1";
-				reg = <0x05e00000 0x00200000>;
-				read-only;
-			};
-
 			/*
-			 * 单槽布局：osgi0(0x06000000/30M) + osgi1(0x07e00000/30M) +
-			 * plugin_data(0x09c00000/96M) 三块物理连续，合并成一个 156M 的
-			 * 动态 UBI 系统盘（ubi0:rootfs + ubi0:rootfs_data）。
-			 * 内核走上面的 kernel 槽（原厂 kernel1），不占这里。
+			 * 164MiB 跨段第二段：原厂 phoneapp0(2M) + phoneapp1(2M) +
+			 * osgi0(30M) + osgi1(30M) + plugin_data(96M) + awifi(4M)，
+			 * 物理连续 0x05c00000..0x10000000，与 ubiconcat0 一起拼成
+			 * 196MiB 共享 UBI。
 			 */
-			partition@6000000 {
-				compatible = "linux,ubi";
-				label = "ubi";
-				reg = <0x06000000 0x09c00000>;
-			};
-
-			partition@fc00000 {
-				label = "awifi";
-				reg = <0x0fc00000 0x00400000>;
-				read-only;
+			ubiconcat1: partition@5c00000 {
+				label = "ubiconcat1";
+				reg = <0x05c00000 0x0a400000>;
 			};
 		};
 	};
