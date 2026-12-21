@@ -5,7 +5,7 @@
  *  - Memory:   512 MiB DDR3 @ 0x80000000
  *  - Flash:    256 MiB SPI-NAND on &spifc @ 50 MHz (non-destructive dual-boot:
  *              stock boot/kernel0/others/tags/usercfg/middleware/wlan preserved
- *              read-only; kernel1 32M @ 0x2200000 + 196M ubiconcat UBI).
+ *              read-only; kernel1 32M @ 0x2200000 + ubi 96M @ 0x9c00000).
  *  - Ethernet: 1x 2.5GbE (Realtek RTL8226/RTL8221B C45 @ MDIO1 PHY 5 -> NPPT)
  *              3x 1GbE   (Internal GE PHY 0xb..0xd @ MDIO0 -> SMAC1..3)
  *  - Optical:  GN28L95 BOSA on &pon_i2c (gpio0.7/0.8), txp=gpio2.2, opsd=gpio2.1.
@@ -150,28 +150,6 @@
 		};
 	};
 
-	/*
-	 * 196 MiB 跨段拼接 UBI：ubiconcat0(32M @0x200000) + ubiconcat1(164M @0x5c00000)
-	 * = 0x0c400000。中间 others/parameter tags/usercfg/middleware/wlan 原地只读保留。
-	 * 不写 zte,boot-mode-*，任何引导模式下都建 concat。
-	 */
-	ubi-concat {
-		compatible = "mtd-concat";
-		devices = <&ubiconcat0 &ubiconcat1>;
-
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@0 {
-				compatible = "linux,ubi";
-				label = "ubi";
-				reg = <0x00000000 0x0c400000>;
-			};
-		};
-	};
-
 	/* PCIe controllers + MSI are provided by next dtsi (zx279133.dtsi);
 	 * board pinctrl pins remain in &pinctrl. Enabled via &pcie0/&pcie1/
 	 * &msi0/&msi1/&woe references appended at end of file. */
@@ -267,13 +245,10 @@
 				read-only;
 			};
 
-			/*
-			 * 原厂 kernel0（32M）被征用为 UBI 的第一段：一旦被格式化成 UBI，
-			 * 原厂 zxboot 会跳过它，直接启动下面 kernel 槽（#conf@133）。
-			 */
-			ubiconcat0: partition@200000 {
-				label = "ubiconcat0";
+			partition@200000 {
+				label = "kernel0";
 				reg = <0x00200000 0x02000000>;
+				read-only;
 			};
 
 			/* Stock kernel1 slot used for ZWRT raw FIT kernel */
@@ -312,14 +287,34 @@
 				read-only;
 			};
 
+			partition@5c00000 {
+				label = "phoneapp0";
+				reg = <0x05c00000 0x00200000>;
+				read-only;
+			};
+
+			partition@5e00000 {
+				label = "phoneapp1";
+				reg = <0x05e00000 0x00200000>;
+				read-only;
+			};
+
 			/*
-			 * 164 MiB 尾部回收：phoneapp0(2M) + phoneapp1(2M) + osgi0(30M) +
-			 * osgi1(30M) + plugin_data(96M) + awifi(4M)，与上面的 ubiconcat0
-			 * 由 mtd-concat 拼成 196 MiB 动态 UBI（overlay ≈149.3M）。
+			 * 单槽布局：osgi0(0x06000000/30M) + osgi1(0x07e00000/30M) +
+			 * plugin_data(0x09c00000/96M) 三块物理连续，合并成一个 156M 的
+			 * 动态 UBI 系统盘（ubi0:rootfs + ubi0:rootfs_data）。
+			 * 内核走上面的 kernel 槽（原厂 kernel1），不占这里。
 			 */
-			ubiconcat1: partition@5c00000 {
-				label = "ubiconcat1";
-				reg = <0x05c00000 0x0a400000>;
+			partition@6000000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x06000000 0x09c00000>;
+			};
+
+			partition@fc00000 {
+				label = "awifi";
+				reg = <0x0fc00000 0x00400000>;
+				read-only;
 			};
 		};
 	};
