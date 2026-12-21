@@ -4,8 +4,11 @@ config defaults
 	option input 'REJECT'
 	option output 'ACCEPT'
 	option forward 'REJECT'
-	option flow_offloading '1'
-	option flow_offloading_hw '1'
+	# SK-D849N: MT7916 闭源无线驱动 + flowtable 一起用会让无线客户端的"回程包"被丢，
+	# 现象是手机能连上、能拿 IP、DNS 通，但所有转发连接都卡在 SYN_RECV 打不开网页。
+	# 本机型默认关闭软件/硬件流量卸载。
+	option flow_offloading '0'
+	option flow_offloading_hw '0'
 	option fullcone '1'
 	option fullcone6 '0'
 
