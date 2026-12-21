@@ -367,6 +367,15 @@ jobs:
           || { echo "FATAL: uci-defaults 没启用 mtwifi-shutdown 钩子" >&2; exit 1; }
         echo "热重启前置卸载钩子自检 (OK)"
 
+        # 逐台校准抽取：必须先试 -o（完整 0xA0000 caldata），只试 -e 会拿到 4KiB
+        # 被尺寸判死回落到内置，导致每台机器 MAC 串成镜像里写死的那份
+        CD=files/lib/preinit/81_zte_mtwifi_caldata
+        grep -q 'for mode in -o -e' "$CD" \
+          || { echo "FATAL: 校准备份脚本没先试 -o（会回落到内置校准，MAC 串台）" >&2; exit 1; }
+        grep -q '655360' "$CD" || { echo "FATAL: 校准脚本缺 0xA0000 尺寸闸门" >&2; exit 1; }
+        grep -q 'ffffffffffff' "$CD" || { echo "FATAL: 校准脚本缺 MAC 全 0/全 FF 有效性检查" >&2; exit 1; }
+        echo "逐台校准抽取自检 (OK)"
+
         # 旧路线残留不能混进来（否则会覆盖/顶掉新栈）
         for old in \
           files/usr/share/rpcd/ucode/netifd-wireless-compat \

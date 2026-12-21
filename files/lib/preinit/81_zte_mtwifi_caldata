@@ -7,9 +7,11 @@
 #   * MT7916AN 的闭源 mtwifi 按 l1profile 的 INDEX0_EEPROM_size 读 EEPROM，
 #     本机原厂取值 0xA0000（655360 字节）；喂 4KiB 桩会导致驱动整段放弃，
 #     表现就是只出 ra0、MAC 全 0、5G rax0 不出现。
-#   * 本机原厂 EEPROM 已从原厂 rootfs 的 JFFS2 里取出（明文，含真实 MAC），
-#     随镜像内置在 /etc/wireless/mt7916/e2p/MT7916_EEPROM.bin。
-#   * "wlan" MTD 分区里是厂商加密容器，抽不出明文校准，只能当次要来源。
+#   * 本机原厂 EEPROM 早期是从原厂 rootfs 的 JFFS2 里取出再内置进镜像的，
+#     但那是"某一台"的数据（带它自己的 MAC），换机就会串 MAC。
+#   * "wlan" MTD 分区里存的是逐台校准：用 `zte-wlan-caldata -o` 能抽出完整
+#     0xA0000 明文（含本机真实 MAC）；只跑 `-e` 只会得到 4KiB 的 mt76 格式，
+#     尺寸对不上就被判无效 —— 这是之前每台都回落到内置、MAC 串台的根因。
 
 EEPROM_SIZE_HEX=0xa0000
 EEPROM_KEEP=/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin
@@ -25,6 +27,42 @@ zte_mtwifi_has_pcie_wifi() {
 	return 1
 }
 
+# 从 wlan 分区尝试抽本机逐台校准。
+# 关键：必须两种输出都试，只看 -e 会误判。
+#   -o  完整 caldata（0xA0000，mtwifi 真正要的格式）—— CM 版这里能出来
+#   -e  4KiB 的 mt76 vanilla eeprom        —— 只能给开源 mt76 用，尺寸必然 != 0xA0000
+# 2026-12-21 实机取证：只跑 -e 时拿到 4096 字节，被"尺寸不符"判无效后回落到内置 640K，
+# 于是每台机器都变成镜像里写死的那份 MAC（本机就被串成别台的 b8:8e:b0:9a:8e:9d），
+# 真正的原厂校准（这台是 70:3a:8c:77:25:69）反而没被用上。
+zte_mtwifi_try_caldata() {
+	local cand=$1
+	local tool=/usr/sbin/zte-wlan-caldata
+	local mode size mac
+
+	[ -x "$tool" ] || return 1
+
+	for mode in -o -e; do
+		rm -f "$cand"
+		"$tool" "$mode" "$cand" >/dev/null 2>&1 || true
+		[ -s "$cand" ] || continue
+		size=$(wc -c < "$cand" | tr -d ' ')
+		if [ "$size" != "655360" ]; then
+			logger -t mtwifi-caldata "zte-wlan-caldata $mode 产出 ${size} bytes != 655360，跳过"
+			continue
+		fi
+		# MAC 在 0x04 起 6 字节：全 0 / 全 FF 说明是空壳或加密体，不能用
+		mac=$(od -An -tx1 -N6 -j4 "$cand" 2>/dev/null | tr -d ' \n')
+		case "$mac" in
+		000000000000|ffffffffffff)
+			logger -t mtwifi-caldata "zte-wlan-caldata $mode 的 MAC 全 0/全 FF，判为无效"
+			continue ;;
+		esac
+		logger -t mtwifi-caldata "wlan 分区抽出本机校准 OK（mode=$mode, ${size} bytes, MAC=$(echo "$mac" | sed 's/../&:/g;s/:$//')）"
+		return 0
+	done
+	return 1
+}
+
 zte_mtwifi_stage_caldata() {
 	local tmp=/tmp/zte-mtwifi
 	local cand=$tmp/MT7916_EEPROM.bin
@@ -34,21 +72,17 @@ zte_mtwifi_stage_caldata() {
 
 	mkdir -p "$tmp" /lib/firmware/e2p /etc/wireless/mt7916/e2p
 
-	# 1) 先从 wlan 分区尝试抽本机逐台校准（CU/CT 版布局可用；CM 版是加密体，
-	#    抽出来的尺寸不会是 0xA0000，后面会被判为无效）
-	if [ -x /usr/sbin/zte-wlan-caldata ]; then
-		/usr/sbin/zte-wlan-caldata -e "$cand" >/dev/null 2>&1
-	fi
-
-	# 2) 只有尺寸严格等于 0xA0000 的才算有效校准，覆盖内置那份
-	if [ -s "$cand" ]; then
-		size=$(wc -c < "$cand" | tr -d ' ')
-		if [ "$size" = "655360" ]; then
-			cp -f "$cand" "$EEPROM_KEEP" 2>/dev/null
-			logger -t mtwifi-caldata "使用 wlan 分区抽出的本机校准 (${size} bytes)"
+	# 1) 逐台校准优先：抽得到就用它，抽不到才回落到镜像内置那份
+	if zte_mtwifi_try_caldata "$cand"; then
+		if cp -f "$cand" "$EEPROM_KEEP" 2>/dev/null; then
+			sync
+			logger -t mtwifi-caldata "已启用本机逐台校准（覆盖内置）"
 		else
-			logger -t mtwifi-caldata "wlan 分区校准尺寸 ${size} != 655360，保留内置校准"
+			logger -t mtwifi-caldata "写 $EEPROM_KEEP 失败，继续用内置校准"
 		fi
+	else
+		size=$(wc -c < "$EEPROM_KEEP" 2>/dev/null | tr -d ' ')
+		logger -t mtwifi-caldata "wlan 分区抽不出有效校准，保留内置 EEPROM (${size:-0} bytes)"
 	fi
 
 	[ -s "$EEPROM_KEEP" ] || {
