@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# SK-D849N：启用"重启前卸载 mt_wifi"的停机钩子（热重启不复位 MT7916，
+# 见 /etc/init.d/mtwifi-shutdown 里的说明）。
+case "$(board_name)" in
+skyworth,sk-d849n*) ;;
+*) exit 0 ;;
+esac
+[ -x /etc/init.d/mtwifi-shutdown ] && /etc/init.d/mtwifi-shutdown enable
+exit 0

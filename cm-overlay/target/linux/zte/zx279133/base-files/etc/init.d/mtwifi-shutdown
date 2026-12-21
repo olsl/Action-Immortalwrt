@@ -1,0 +1,56 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# SK-D849N：重启/关机前先把无线接口下掉并卸载 mt_wifi。
+#
+# 根因：DTS 里 pcie0/pcie1 没有 reset-gpios，热重启只复位 SoC，MT7916 不做硬件
+# 复位，芯片带着上一次开机的固件、DMA 描述符和 Bus Master 继续跑。新内核起来后
+# ifconfig rax0 up -> mt_wifi_open -> mt_wifi_init -> WfInit -> WfHifInit ->
+# hif_sys_init -> mt7916_ctrl_rxv_group -> mac_io_read32 读芯片寄存器收不到完成
+# 包，CPU0 关中断自旋，rcu_sched self-detected stall，整机假死（br-lan 起不来，
+# 只剩 LAN1 灯亮，串口 shell 还能 echo 但网络全断）。
+#
+# 实测：运行状态 wifi down + rmmod mt_wifi 之后再 reboot，开机完全正常；驱动卸载
+# 会走 RTMPDrvClose/WfTerminate 把 MAC 复位并停掉 DMA。但 shutdown 阶段 ubus 与
+# netifd 已退出，`wifi down` 不再生效、netdev 还挂在驱动上导致 rmmod EBUSY，
+# 所以这里直接 ip link down 触发驱动 close，再重试 rmmod。
+#
+# 停机顺序：STOP=19 < network(20)，保证网络先停、接口已 down 再卸载。
+# 注意：不要写 USE_PROCD=0 —— rc.common 判断的是 [ -n "$USE_PROCD" ]，字符串
+# "0" 也是非空，会进 procd 分支把自定义 stop() 覆盖成 procd_kill（实测踩过）。
+
+START=19
+STOP=19
+TRACE=/root/mtwifi-shutdown.log
+
+start() { :; }
+
+stop() {
+	local i ref
+
+	# 模块已经不在了，说明上次退出很干净
+	[ -d /sys/module/mt_wifi ] || return 0
+
+	echo "$(date '+%F %T') stop start ref=$(cat /sys/module/mt_wifi/refcnt 2>/dev/null)" >> $TRACE
+
+	for i in rax0 ra0 rai0 rax1 rax2 apcli0 apclix0; do
+		ip link set dev "$i" down 2>/dev/null
+	done
+	sleep 2
+
+	for i in 1 2 3 4; do
+		if rmmod mt_wifi 2>/dev/null; then
+			echo "$(date '+%F %T') mt_wifi unloaded (try $i)" >> $TRACE
+			return 0
+		fi
+		ref=$(cat /sys/module/mt_wifi/refcnt 2>/dev/null)
+		echo "$(date '+%F %T') rmmod try $i failed ref=$ref" >> $TRACE
+		sleep 1
+	done
+
+	# 兜底：让内核摘掉两颗 PCIe 设备，驱动 remove 会做芯片复位
+	for i in 0000:01:00.0 0001:01:00.0; do
+		echo 1 > /sys/bus/pci/devices/$i/remove 2>/dev/null
+	done
+	echo "$(date '+%F %T') fallback pci remove done" >> $TRACE
+}

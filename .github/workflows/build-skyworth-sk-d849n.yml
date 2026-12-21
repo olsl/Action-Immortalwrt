@@ -346,6 +346,21 @@ jobs:
         done
         echo "关键脚本执行位 +x (OK)"
 
+        # 热重启必须先把 mt_wifi 卸掉，否则 MT7916 不复位、开机卡死在
+        # mt7916_ctrl_rxv_group -> mac_io_read32（RCU stall 整机假死）
+        SD=cm-overlay/target/linux/zte/zx279133/base-files/etc/init.d/mtwifi-shutdown
+        [ -x "$SD" ] || { echo "FATAL: 缺停机钩子 $SD 或其执行位" >&2; exit 1; }
+        grep -q 'rmmod mt_wifi' "$SD" || { echo "FATAL: 停机钩子没卸载 mt_wifi" >&2; exit 1; }
+        grep -q 'ip link set dev' "$SD" || { echo "FATAL: 停机钩子没用 ip link down 触发驱动 close" >&2; exit 1; }
+        if grep -q 'USE_PROCD' "$SD"; then
+          echo "FATAL: 停机钩子里不能出现 USE_PROCD（\"0\" 也非空，rc.common 会覆盖自定义 stop）" >&2
+          exit 1
+        fi
+        grep -q 'mtwifi-shutdown enable' \
+          cm-overlay/target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzzz-sk-d849n-mtwifi-shutdown \
+          || { echo "FATAL: uci-defaults 没启用 mtwifi-shutdown 钩子" >&2; exit 1; }
+        echo "热重启前置卸载钩子自检 (OK)"
+
         # 旧路线残留不能混进来（否则会覆盖/顶掉新栈）
         for old in \
           files/usr/share/rpcd/ucode/netifd-wireless-compat \
