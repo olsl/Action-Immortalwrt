@@ -51,7 +51,14 @@ zte_mtwifi_try_caldata() {
 			continue
 		fi
 		# MAC 在 0x04 起 6 字节：全 0 / 全 FF 说明是空壳或加密体，不能用
-		mac=$(od -An -tx1 -N6 -j4 "$cand" 2>/dev/null | tr -d ' \n')
+		# 注意：机身 busybox 没有 od / xxd，只有 hexdump（2026-12-21 实测），
+		# 故依次回退；都取不到就只按尺寸放行并告警
+		mac=$(hexdump -v -e '1/1 "%02x"' -s 4 -n 6 "$cand" 2>/dev/null | tr -d ' \n')
+		[ -n "$mac" ] || mac=$(od -An -tx1 -N6 -j4 "$cand" 2>/dev/null | tr -d ' \n')
+		[ -n "$mac" ] || mac=$(xxd -p -l 6 -s 4 "$cand" 2>/dev/null | tr -d ' \n')
+		if [ -z "$mac" ]; then
+			logger -t mtwifi-caldata "无法读取校准 MAC（缺 od/xxd/hexdump），仅按尺寸放行"
+		fi
 		case "$mac" in
 		000000000000|ffffffffffff)
 			logger -t mtwifi-caldata "zte-wlan-caldata $mode 的 MAC 全 0/全 FF，判为无效"
