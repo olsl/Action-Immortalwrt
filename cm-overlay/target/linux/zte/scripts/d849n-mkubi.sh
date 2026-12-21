@@ -19,7 +19,7 @@ set -e
 STAGING="$1"
 ROOTFS="$2"
 OUT="$3"
-PART=${4:-0x9c00000}
+PART=${4:-0xc400000}
 PEB=${5:-0x20000}
 PAGE=${6:-2048}
 
