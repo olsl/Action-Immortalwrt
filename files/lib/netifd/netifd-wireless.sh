@@ -313,10 +313,18 @@ wireless_vif_parse_encryption() {
 _wireless_set_brsnoop_isolation() {
 	local multicast_to_unicast="$1"
 	local isolate
+	local proxy_arp
 
-	json_get_vars isolate proxy_arp
+	# 调用方已 json_select config：isolate / proxy_arp / multicast_to_unicast
+	# 均由 netifd 放在 config 层。原实现从 interfaces["xx"] 外层读
+	# multicast_to_unicast，而外层并无该字段，导致其恒按默认 1 处理，
+	# 无条件注入 isolate=1，使 uci 中 isolate=0 / multicast_to_unicast=0
+	# 都无法关闭 AP 客户端隔离（mtwifi_cfg 会将其写成 NoForwarding=1）。
+	json_get_vars isolate proxy_arp multicast_to_unicast
 
-	[ ${isolate:-0} -gt 0 -o -z "$network_bridge" ] && return
+	# 用户已在 uci 中显式设置 isolate（0=不隔离 / 1=隔离）时直接尊重，不覆盖
+	[ -n "$isolate" -o -z "$network_bridge" ] && return
+
 	[ ${multicast_to_unicast:-1} -gt 0 -o ${proxy_arp:-0} -gt 0 ] && json_add_boolean isolate 1
 }
 
