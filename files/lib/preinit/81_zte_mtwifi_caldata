@@ -3,18 +3,26 @@
 #
 # zte-mtwifi-support 包里 /lib/preinit/81_zte_mtwifi_caldata 的覆盖版本。
 #
-# 关键事实（2026-12-18 实机取证）：
+# 关键事实（2026-12-18 / 2026-12-23 实机取证）：
 #   * MT7916AN 的闭源 mtwifi 按 l1profile 的 INDEX0_EEPROM_size 读 EEPROM，
 #     本机原厂取值 0xA0000（655360 字节）；喂 4KiB 桩会导致驱动整段放弃，
 #     表现就是只出 ra0、MAC 全 0、5G rax0 不出现。
-#   * 本机原厂 EEPROM 早期是从原厂 rootfs 的 JFFS2 里取出再内置进镜像的，
-#     但那是"某一台"的数据（带它自己的 MAC），换机就会串 MAC。
-#   * "wlan" MTD 分区里存的是逐台校准：用 `zte-wlan-caldata -o` 能抽出完整
-#     0xA0000 明文（含本机真实 MAC）；只跑 `-e` 只会得到 4KiB 的 mt76 格式，
-#     尺寸对不上就被判无效 —— 这是之前每台都回落到内置、MAC 串台的根因。
+#   * "wlan" MTD 分区里存的是逐台校准：`zte-wlan-caldata -o` 能抽出完整
+#     0xA0000 明文（含本机真实 MAC）；`-e` 只出 4KiB 的 mt76 格式。
+#   * 两种格式头部同构（实测 849 原厂 640K：0x00 起 16 79，0x04 起 6 字节 MAC），
+#     4KiB 就是同一张表的前 4KiB。因此 wlan 区抽不到 0xA0000 时（847 就属于
+#     这种情况：wlan 区里是 JFFS2 的 BOSA LUT 集），可以把本机 4KiB 头
+#     覆盖到同型号 640K 模板的头部，得到"本机头部 + 模板功率表"的可用校准。
+#
+# 三个层级，按优先级：
+#   1) -o 抽到 0xA0000 且 MAC 有效            → 直接用（本机完整校准）
+#   2) -e 抽到 4KiB 且芯片号/MAC 有效         → 灌进 640K 模板头部（转换）
+#   3) 都不行                                  → 保留镜像内置 640K（最后手段）
 
 EEPROM_SIZE_HEX=0xa0000
 EEPROM_KEEP=/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin
+# squashfs 里未被覆盖过的原件：转换时以它为模板，避免拿"上一次转换结果"当底
+EEPROM_TEMPLATE=/rom/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin
 
 zte_mtwifi_has_pcie_wifi() {
 	local st
@@ -27,13 +35,20 @@ zte_mtwifi_has_pcie_wifi() {
 	return 1
 }
 
-# 从 wlan 分区尝试抽本机逐台校准。
-# 关键：必须两种输出都试，只看 -e 会误判。
-#   -o  完整 caldata（0xA0000，mtwifi 真正要的格式）—— CM 版这里能出来
-#   -e  4KiB 的 mt76 vanilla eeprom        —— 只能给开源 mt76 用，尺寸必然 != 0xA0000
-# 2026-12-21 实机取证：只跑 -e 时拿到 4096 字节，被"尺寸不符"判无效后回落到内置 640K，
-# 于是每台机器都变成镜像里写死的那份 MAC（本机就被串成别台的 b8:8e:b0:9a:8e:9d），
-# 真正的原厂校准（这台是 70:3a:8c:77:25:69）反而没被用上。
+# 读文件某个偏移的十六进制串（机身 busybox 多数没有 od/xxd，只有 hexdump）
+zte_hex() {
+	local f=$1 skip=$2 n=$3
+	hexdump -v -e '1/1 "%02x"' -s "$skip" -n "$n" "$f" 2>/dev/null | tr -d ' \n'
+}
+
+zte_mtwifi_mac_ok() {
+	case "$1" in
+	''|000000000000|ffffffffffff) return 1 ;;
+	esac
+	return 0
+}
+
+# 从 wlan 分区尝试抽本机逐台校准（只要 0xA0000 的完整件）
 zte_mtwifi_try_caldata() {
 	local cand=$1
 	local tool=/usr/sbin/zte-wlan-caldata
@@ -50,36 +65,92 @@ zte_mtwifi_try_caldata() {
 			logger -t mtwifi-caldata "zte-wlan-caldata $mode 产出 ${size} bytes != 655360，跳过"
 			continue
 		fi
-		# MAC 在 0x04 起 6 字节：全 0 / 全 FF 说明是空壳或加密体，不能用
-		# 注意：机身 busybox 没有 od / xxd，只有 hexdump（2026-12-21 实测），
-		# 故依次回退；都取不到就只按尺寸放行并告警
-		mac=$(hexdump -v -e '1/1 "%02x"' -s 4 -n 6 "$cand" 2>/dev/null | tr -d ' \n')
-		[ -n "$mac" ] || mac=$(od -An -tx1 -N6 -j4 "$cand" 2>/dev/null | tr -d ' \n')
-		[ -n "$mac" ] || mac=$(xxd -p -l 6 -s 4 "$cand" 2>/dev/null | tr -d ' \n')
-		if [ -z "$mac" ]; then
-			logger -t mtwifi-caldata "无法读取校准 MAC（缺 od/xxd/hexdump），仅按尺寸放行"
+		mac=$(zte_hex "$cand" 4 6)
+		if zte_mtwifi_mac_ok "$mac"; then
+			logger -t mtwifi-caldata "wlan 分区抽出本机校准 OK（mode=$mode, ${size} bytes, MAC=$(echo "$mac" | sed 's/../&:/g;s/:$//')）"
+			return 0
 		fi
-		case "$mac" in
-		000000000000|ffffffffffff)
-			logger -t mtwifi-caldata "zte-wlan-caldata $mode 的 MAC 全 0/全 FF，判为无效"
-			continue ;;
-		esac
-		logger -t mtwifi-caldata "wlan 分区抽出本机校准 OK（mode=$mode, ${size} bytes, MAC=$(echo "$mac" | sed 's/../&:/g;s/:$//')）"
-		return 0
+		logger -t mtwifi-caldata "zte-wlan-caldata $mode 的 MAC 不可用（${mac:-读不出}），跳过"
 	done
 	return 1
+}
+
+# 4KiB(mt76 格式) → 640KiB(闭源格式)：头部移植
+zte_mtwifi_convert_mt76() {
+	local tmp=/tmp/zte-mtwifi
+	local e4=$tmp/e4k.bin
+	local out=$tmp/MT7916_EEPROM.conv.bin
+	local base=$EEPROM_TEMPLATE
+	local size hdr mac mac2
+
+	[ -x /usr/sbin/zte-wlan-caldata ] || return 1
+
+	rm -f "$e4"
+	/usr/sbin/zte-wlan-caldata -e "$e4" >/dev/null 2>&1 || true
+	if [ ! -s "$e4" ]; then
+		return 1
+	fi
+
+	size=$(wc -c < "$e4" | tr -d ' ')
+	if [ "$size" != "4096" ]; then
+		logger -t mtwifi-caldata "mt76 头不是 4096 字节（${size}），不转换"
+		return 1
+	fi
+
+	hdr=$(zte_hex "$e4" 0 2)
+	if [ "$hdr" != "1679" ]; then
+		logger -t mtwifi-caldata "mt76 头芯片号不是 1679（${hdr:-读不出}），不转换"
+		return 1
+	fi
+
+	mac=$(zte_hex "$e4" 4 6)
+	if ! zte_mtwifi_mac_ok "$mac"; then
+		logger -t mtwifi-caldata "mt76 头里 MAC 不可用（${mac:-读不出}），不转换"
+		return 1
+	fi
+
+	[ -s "$base" ] || base=$EEPROM_KEEP
+	size=$(wc -c < "$base" 2>/dev/null | tr -d ' ')
+	if [ "$size" != "655360" ]; then
+		logger -t mtwifi-caldata "640K 模板不可用（${size:-0}），不转换"
+		return 1
+	fi
+
+	cp -f "$base" "$out" || return 1
+	dd if="$e4" of="$out" bs=4096 count=1 conv=notrunc 2>/dev/null || {
+		logger -t mtwifi-caldata "把 4K 头写进模板失败"
+		rm -f "$out"
+		return 1
+	}
+
+	size=$(wc -c < "$out" | tr -d ' ')
+	if [ "$size" != "655360" ]; then
+		logger -t mtwifi-caldata "转换后尺寸异常（${size}）"
+		rm -f "$out"
+		return 1
+	fi
+	mac2=$(zte_hex "$out" 4 6)
+	if [ "$mac2" != "$mac" ]; then
+		logger -t mtwifi-caldata "转换后 MAC 回读不一致（${mac2}）"
+		rm -f "$out"
+		return 1
+	fi
+
+	logger -t mtwifi-caldata "已把本机 mt76 4KiB 头补进 640K 模板（芯片 0x1679, MAC=$(echo "$mac" | sed 's/../&:/g;s/:$//')，功率表用模板）"
+	return 0
 }
 
 zte_mtwifi_stage_caldata() {
 	local tmp=/tmp/zte-mtwifi
 	local cand=$tmp/MT7916_EEPROM.bin
+	local conv=$tmp/MT7916_EEPROM.conv.bin
 	local size
 
 	zte_mtwifi_has_pcie_wifi || return 0
 
 	mkdir -p "$tmp" /lib/firmware/e2p /etc/wireless/mt7916/e2p
 
-	# 1) 逐台校准优先：抽得到就用它，抽不到才回落到镜像内置那份
+	# 1) 逐台完整校准优先
 	if zte_mtwifi_try_caldata "$cand"; then
 		if cp -f "$cand" "$EEPROM_KEEP" 2>/dev/null; then
 			sync
@@ -87,6 +158,16 @@ zte_mtwifi_stage_caldata() {
 		else
 			logger -t mtwifi-caldata "写 $EEPROM_KEEP 失败，继续用内置校准"
 		fi
+	# 2) 抽不到 640K，但抽得到 4K：头部移植后使用
+	elif zte_mtwifi_convert_mt76 && [ -s "$conv" ]; then
+		if cp -f "$conv" "$EEPROM_KEEP" 2>/dev/null; then
+			sync
+			logger -t mtwifi-caldata "已启用转换校准（本机 4K 头 + 模板功率表）"
+		else
+			rm -f "$conv"
+			logger -t mtwifi-caldata "转换结果写不进 $EEPROM_KEEP，继续用内置校准"
+		fi
+	# 3) 兜底：镜像内置
 	else
 		size=$(wc -c < "$EEPROM_KEEP" 2>/dev/null | tr -d ' ')
 		logger -t mtwifi-caldata "wlan 分区抽不出有效校准，保留内置 EEPROM (${size:-0} bytes)"
@@ -97,11 +178,11 @@ zte_mtwifi_stage_caldata() {
 		return 1
 	}
 
-	# 3) 摆好闭源 mtwifi 可能读取的所有路径
+	# 摆好闭源 mtwifi 可能读取的所有路径
 	ln -sf "$EEPROM_KEEP" /lib/firmware/MT7916_EEPROM.bin
 	ln -sf "$EEPROM_KEEP" /lib/firmware/e2p/MT7916_EEPROM.bin
 
-	# 4) l1profile.dat：EEPROM_size 必须与真实文件尺寸一致（0xA0000）
+	# l1profile.dat：EEPROM_size 必须与真实文件尺寸一致（0xA0000）
 	if [ ! -s /etc/wireless/l1profile.dat ]; then
 		cat > /etc/wireless/l1profile.dat <<EOF
 Default
