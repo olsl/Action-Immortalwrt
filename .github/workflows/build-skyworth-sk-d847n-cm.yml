@@ -225,6 +225,17 @@ jobs:
                  target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata \
                  target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzz-sk-d849n-wifi \
                  target/linux/zte/zx279133/base-files/etc/uci-defaults/98-sk-d849n-zram
+        # 这批 base-files 脚本内部全是按 board_name 设门（skyworth,sk-d849n）。
+        # 847N CM 的 compatible 是 skyworth,sk-d847n，必须就地改成 847 的板名，
+        # 否则 zram / RPS / 首启网络 / 首启无线 / mtwifi 停机钩子全部不会生效。
+        for f in $(grep -rl 'skyworth,sk-d849n' target/linux/zte/zx279133/base-files/ 2>/dev/null); do
+          sed -i 's/skyworth,sk-d849n/skyworth,sk-d847n/g; s/SK-D849N/SK-D847N/g' "$f"
+          echo "REWRITE $f"
+        done
+        if grep -rq 'skyworth,sk-d849n' target/linux/zte/zx279133/base-files/; then
+          echo 'FATAL: 仍有 base-files 脚本按 849 板名设门，847 上不会生效' >&2; exit 1
+        fi
+        echo 'OK   base-files 板名已改写为 skyworth,sk-d847n'
         echo "=== overlay 落地自检 ==="
         for f in \
           target/linux/zte/image/boards/community/skyworth_sk-d847n-cm.mk \
@@ -828,7 +839,7 @@ jobs:
       run: |
         echo "release_tag=$(date +"%Y.%m.%d-%H%M")-d847n-cm-mtwifi" >> $GITHUB_OUTPUT
         cat > "${RELEASE_FILE}" <<'EOF'
-        SK-D849N **CM（移动版）** ZWRT 7.3 固件 —— **MTK 闭源 mtwifi 驱动**
+        SK-D847N **CM（移动版）** ZWRT 7.3 固件 —— **MTK 闭源 mtwifi 驱动**
 
         - 无线：kmod-zte-mt7916-mtwifi（MTK 闭源），网卡走 SoC 自带 PCIe（242-pci-zx279133-pcie + pinctrl 110）
         - 无线用户态（方案甲）：整套移植自 6.2（KST-WF3000A / ImmortalWrt 24.10）的 mtwifi-cfg 栈：
