@@ -45,7 +45,9 @@ define Device/skyworth_sk-d847n-cm
 	kmod-nls-utf8 kmod-nls-cp437 kmod-nls-iso8859-1 \
 	kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether
   # 同时接受 CM 新名与本机实测的 board_name，方便从现有 ZWRT 直接 sysupgrade
-  SUPPORTED_DEVICES += skyworth,sk-d847n-cm skyworth,sk-d847n
+  # 兼容项：847 上现在跑的就是 849 CM 固件（board_name=skyworth,sk-d849n），
+  # 不列这一项的话，从现状 sysupgrade 过来会被判 invalid sysupgrade file。
+  SUPPORTED_DEVICES += skyworth,sk-d847n-cm skyworth,sk-d847n skyworth,sk-d849n
   # 内存引导包（首次安装/救砖）：initramfs FIT 也封 0x99999999 槽头，可直接写 kernel1。
   # 关键：它的 DTS 与正式固件完全一致（196M 跨段分区），所以引导起来就能直接
   # ubiformat/sysupgrade 建盘，不会出现「引导内核与系统内核分区表不一致」。
