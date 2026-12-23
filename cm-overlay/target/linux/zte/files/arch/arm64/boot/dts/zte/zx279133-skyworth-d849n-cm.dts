@@ -346,16 +346,8 @@
 	status = "okay";
 };
 
-/*
- * 847/849 这类双 RC 板子的第二条 lane（master HIF，14c3:7906）在冷启动时
- * 经常停在 POLL_ACTIVE：链路上能看到设备、但训练进不了 L0，dmesg 表现为
- * "Device found, but not active"，于是闭源 mtwifi 只有 790a 一个 slave、
- * 建不出 ra0/rax0。打开 zte,pcie-retrain 让驱动在起 LTSSM 前重新拉一次
- * PERST#（并允许 stop/start 重训），把端点复位干净再训练。
- */
 &pcie1 {
 	status = "okay";
-	zte,pcie-retrain;
 };
 
 &woe {
