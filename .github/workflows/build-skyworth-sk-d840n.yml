@@ -1,6 +1,9 @@
 #
 # 创维 SK-D840N (中兴 ZX279133) - ZWRT / ImmortalWrt 7.x
 # 用途: PON 光口直拨 + 旁路由 OpenClash(TProxy)，编入 nft_tproxy / dnsmasq-full / jq 等
+# initramfs: 与 SK-D849N CM 同格式 —— 480 字节 0x99999999 槽头 + FIT（with-initrd），
+#            在 workflow 里给 skyworth_sk-d840n 板级定义补 KERNEL_INITRAMFS 的
+#            `| zte-onu-kernel-slot 0x2000000`（复用上游同一 Build 命令），并做闸门自检
 #
 name: Build SK-D840N (ZX279133) ZWRT
 
@@ -69,6 +72,49 @@ jobs:
         echo "=== 源码 commit ==="
         git -C openwrt log -1 --format='%H %cd %s'
 
+    - name: Seal SK-D840N initramfs with 0x99999999 slot header (same path as SK-D849N CM)
+      run: |
+        # SK-D849N CM 的 initramfs 也是「480 字节 0x99999999 槽头 + FIT」，实现方式是在
+        # 板级定义里给 KERNEL_INITRAMFS 追加 `| zte-onu-kernel-slot 0x2000000`
+        # （见仓库 cm-overlay/target/linux/zte/image/boards/community/skyworth_sk-d849n-cm.mk）。
+        # 上游 Device/zte-xgpon-onu-zxboot-ubi 只给 KERNEL（sysupgrade 正式内核）加了这一步，
+        # KERNEL_INITRAMFS 没加，所以 SK-D840N 的 initramfs 此前是裸 FIT。
+        # 这里按 849N 完全相同的写法、复用上游同一个 Build/zte-onu-kernel-slot 与
+        # target/linux/zte/mkfw/zte-onu-mkfw.py 给 840N 补上同一行；只改
+        # skyworth_sk-d840n 这一块，其它机型与 840N 的 KERNEL/sysupgrade 均不动。
+        cd openwrt
+        test -f target/linux/zte/mkfw/zte-onu-mkfw.py \
+          || { echo "::error::上游缺 target/linux/zte/mkfw/zte-onu-mkfw.py"; exit 1; }
+        grep -q 'define Build/zte-onu-kernel-slot' target/linux/zte/image/Makefile \
+          || { echo "::error::上游缺 Build/zte-onu-kernel-slot"; exit 1; }
+        MK=target/linux/zte/image/boards/community/skyworth_sk-d840n.mk
+        [ -f "$MK" ] || { echo "::error::缺板级定义 $MK"; exit 1; }
+        python3 - "$MK" <<'PY'
+        import re, sys
+        p = sys.argv[1]
+        s = open(p).read()
+        line = ("  KERNEL_INITRAMFS = kernel-bin | gzip | fit gzip "
+                "$$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | "
+                "zte-onu-kernel-slot 0x2000000")
+        if 'KERNEL_INITRAMFS' not in s:
+            m = re.search(r'(define Device/skyworth_sk-d840n\n.*?)(^endef\n)', s, re.S | re.M)
+            if not m:
+                sys.exit("FATAL: 找不到 define Device/skyworth_sk-d840n 块")
+            s = s[:m.end(1)] + line + "\n" + s[m.end(1):]
+            open(p, 'w').write(s)
+            print("PATCHED: 已在 define Device/skyworth_sk-d840n 中加入 KERNEL_INITRAMFS 槽头打包")
+        else:
+            print("ALREADY PATCHED: 已存在 KERNEL_INITRAMFS，未重复写入")
+        PY
+        grep -q 'KERNEL_INITRAMFS = .*with-initrd | zte-onu-kernel-slot 0x2000000' "$MK" \
+          || { echo "::error::KERNEL_INITRAMFS 槽头打包行未生效"; exit 1; }
+        echo "=== 改动范围（必须只有 $MK）==="
+        git status --porcelain
+        MODS=$(git status --porcelain | wc -l)
+        [ "$MODS" = "1" ] || { echo "::error::源码树改动文件数=$MODS，预期只有 1"; git status --porcelain; exit 1; }
+        git diff -- "$MK"
+        echo "SK-D840N initramfs 槽头打包补丁自检 (OK)"
+
     - name: Update feeds
       run: |
         cd openwrt
@@ -132,6 +178,150 @@ jobs:
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+
+    - name: Verify slot-wrapped initramfs (0x99999999, same contract as SK-D849N CM)
+      run: |
+        set -o pipefail
+        cd openwrt
+        INIT=$(ls bin/targets/*/*/*-initramfs*.itb bin/targets/*/*/*-initramfs*.bin 2>/dev/null | head -1)
+        [ -n "$INIT" ] || { echo "::error::没有 initramfs 产物（CONFIG_TARGET_ROOTFS_INITRAMFS 没生效？）"; exit 1; }
+        echo "initramfs 产物: $INIT"
+        case "$(basename "$INIT")" in
+          *skyworth_sk-d840n*initramfs*.itb) echo "文件名含 skyworth_sk-d840n 且后缀 .itb (OK)" ;;
+          *) echo "::error::initramfs 产物命名异常: $(basename "$INIT")"; exit 1 ;;
+        esac
+        cat > /tmp/slot_initramfs_gate.py <<'PYEOF'
+        import hashlib, struct, sys
+
+        path = sys.argv[1]
+        d = open(path, 'rb').read()
+        size = len(d)
+        SLOT_MAGIC = bytes.fromhex('999999994444444455555555aaaaaaaa')
+        FIT_MAGIC = b'\xd0\x0d\xfe\xed'
+        errors = []
+
+        def chk(ok, name, detail):
+            print("[%s] %s: %s" % ("PASS" if ok else "FAIL", name, detail))
+            if not ok:
+                errors.append(name)
+
+        print("file   : %s" % path)
+        print("size   : %d bytes" % size)
+        print("sha256 : %s" % hashlib.sha256(d).hexdigest())
+        print("前16字节: %s" % d[:16].hex())
+
+        # 1) 前 16 字节 = 99999999 44444444 55555555 AAAAAAAA
+        chk(d[:16] == SLOT_MAGIC, "前16字节槽头魔数", d[:16].hex())
+
+        # 2) 大小 = 480 + FIT 大小（上游 zte-onu-mkfw.py 会把 FIT 按 16 字节对齐补 0..15 字节 0xff）
+        if size >= 0x1e8:
+            fit_total_hdr = struct.unpack('<I', d[0x54:0x58])[0]
+            fit_size_hdr = struct.unpack('<I', d[0x58:0x5c])[0]
+            fit_off_hdr = struct.unpack('<I', d[0x5c:0x60])[0]
+            fit_declared = struct.unpack('>I', d[0x1e4:0x1e8])[0]
+        else:
+            fit_total_hdr = fit_size_hdr = fit_off_hdr = fit_declared = -1
+        pad = size - 0x1e0 - fit_size_hdr
+        aligned = (fit_size_hdr + 15) & ~15
+        print("header : fit_size(0x58)=%d fit_off(0x5c)=0x%x fit_total(0x54)=%d fit.totalsize=%d" %
+              (fit_size_hdr, fit_off_hdr, fit_total_hdr, fit_declared))
+        print("size   : 文件=%d ; 480+FIT=%d ; 16B对齐填充=%d ; 480+align16(FIT)=%d" %
+              (size, 480 + fit_size_hdr, pad, 480 + aligned))
+        chk(fit_off_hdr == 0x1e0, "槽头 FIT 偏移=0x1e0", "0x%x" % fit_off_hdr)
+        chk(fit_size_hdr > 0 and fit_size_hdr >= fit_declared and fit_size_hdr - fit_declared <= 16,
+            "槽头 FIT 大小与 FIT totalsize 一致",
+            "槽头记录=%d FIT.totalsize=%d 差=%d" % (fit_size_hdr, fit_declared, fit_size_hdr - fit_declared))
+        chk(fit_total_hdr == 480 + aligned, "槽头 total size=480+align16(FIT)", "%d vs %d" % (fit_total_hdr, 480 + aligned))
+        chk(size == 480 + aligned and 0 <= pad < 16 and pad == aligned - fit_size_hdr,
+            "文件大小=480+FIT(+0..15对齐填充)",
+            "file=%d fit=%d 480+fit=%d 实际padding=%d" % (size, fit_size_hdr, 480 + fit_size_hdr, pad))
+
+        # 3) 偏移 0x1E0 起 4 字节 = d00dfeed
+        magic_at = d[0x1e0:0x1e4] if size >= 0x1e4 else b''
+        chk(magic_at == FIT_MAGIC, "偏移 0x1E0 起 FIT 魔数", magic_at.hex())
+
+        fit = d[0x1e0:0x1e0 + fit_declared] if 0 < fit_declared <= size - 0x1e0 else b''
+
+        def parse_fdt(blob):
+            if len(blob) < 40 or blob[:4] != FIT_MAGIC:
+                return None, "bad FIT magic/len=%d" % len(blob)
+            h = struct.unpack('>10I', blob[:40])
+            off_struct, off_strings, size_strings, size_struct = h[2], h[3], h[8], h[9]
+            if off_struct + size_struct > len(blob) or off_strings + size_strings > len(blob):
+                return None, "struct/strings 越界"
+            st = blob[off_struct:off_struct + size_struct]
+            sb = blob[off_strings:off_strings + size_strings]
+            path, nodes, props, pos = [], {}, {}, 0
+            cur = None
+            while pos + 4 <= len(st):
+                tok = struct.unpack('>I', st[pos:pos + 4])[0]
+                pos += 4
+                if tok == 1:  # FDT_BEGIN_NODE
+                    end = st.index(b'\0', pos)
+                    path.append(st[pos:end].decode('latin1'))
+                    pos = (end + 4) & ~3
+                    cur = '/' + '/'.join(x for x in path if x)
+                    nodes.setdefault(cur, [])
+                    props.setdefault(cur, {})
+                elif tok == 2:  # FDT_END_NODE
+                    if path:
+                        path.pop()
+                    cur = ('/' + '/'.join(x for x in path if x)) if path else None
+                elif tok == 3:  # FDT_PROP
+                    ln, noff = struct.unpack('>II', st[pos:pos + 8])
+                    pos += 8
+                    vend = sb.index(b'\0', noff)
+                    pname = sb[noff:vend].decode('latin1')
+                    val = st[pos:pos + ln]
+                    pos = (pos + ln + 3) & ~3
+                    if cur is not None:
+                        props[cur][pname] = val
+                elif tok == 4:  # FDT_NOP
+                    continue
+                elif tok == 9:  # FDT_END
+                    break
+                else:
+                    return None, "未知 token %d @%d" % (tok, pos - 4)
+            return {"nodes": nodes, "props": props}, None
+
+        tree, err = parse_fdt(fit)
+        if err:
+            chk(False, "剥掉 480B 后 FIT 解析", err)
+        else:
+            nodes, props = tree["nodes"], tree["props"]
+            default_val = props.get('/configurations', {}).get('default', b'')
+            default_str = default_val.rstrip(b'\0').decode('latin1')
+            chk(default_str == 'conf@133', "configurations/default", "%r" % default_str)
+            chk('/configurations/conf@133' in nodes, "存在节点 configurations/conf@133",
+                "yes" if '/configurations/conf@133' in nodes else "missing")
+            imgs = sorted(k.split('/')[-1] for k in nodes if k.startswith('/images/') and k.count('/') == 2)
+            print("images : %s" % imgs)
+            for need in ('kernel-1', 'initrd-1', 'fdt-1'):
+                chk(need in imgs, "images 含 %s" % need,
+                    "yes" if need in imgs else "missing (实际: %s)" % imgs)
+
+        if errors:
+            print("::error::initramfs 自检失败 %d 项: %s" % (len(errors), ", ".join(errors)))
+            sys.exit(1)
+        print("=== initramfs 自检全部通过 ===")
+        PYEOF
+        python3 /tmp/slot_initramfs_gate.py "$INIT" | tee /tmp/initramfs_gate.log
+        SHA=$(sha256sum "$INIT" | awk '{print $1}')
+        SIZEB=$(stat -c%s "$INIT")
+        echo "$SHA  $(basename "$INIT")" > "$INIT.sha256"
+        echo "=== initramfs sha256（同时写入同目录 $(basename "$INIT").sha256，随 artifact 上传）==="
+        cat "$INIT.sha256"
+        {
+          echo "### SK-D840N initramfs 480B 槽头自检"
+          echo '```'
+          cat /tmp/initramfs_gate.log
+          echo '```'
+          echo "- 文件: \`$(basename "$INIT")\`"
+          echo "- 大小: ${SIZEB} bytes"
+          echo "- sha256: \`${SHA}\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "INITRAMFS_SHA256=$SHA" >> "$GITHUB_ENV"
+        echo "INITRAMFS_SIZE=$SIZEB" >> "$GITHUB_ENV"
 
     - name: Check space usage
       if: (!cancelled())
