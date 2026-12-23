@@ -1,0 +1,911 @@
+#
+# 创维 SK-D847N CM（中国移动版）— 中兴 ZX279133 + MT7916AN Wi-Fi 6
+#   与 SK-D849N CM 是两套独立固件：硬件同族，但本机型 &pcie1 带
+#   zte,pcie-retrain（主 HIF 冷启动会卡 POLL_ACTIVE，不重训则无线不起）
+#
+# 基线：fxfall/ZWRT next @ d3e73022（锁定提交，Linux 7.3，自带 PCIe 驱动
+#       242-pci-zx279133-pcie 与 pinctrl 110 —— 闭源 mtwifi 也必须有 PCIe 才看得见卡）
+# 无线：MTK 闭源 mtwifi（kmod-zte-mt7916-mtwifi，从历史提交 b9c57c7ded43 恢复）
+#       + 本机校准优先、内置默认校准兜底
+# 分区：单槽 + 196M 跨段 concat UBI —— 原厂只读分区原位保留，只写
+#       kernel1 (32M@0x2200000) 与 ubiconcat0(32M@0x200000) +
+#       ubiconcat1(164M@0x5c00000) 拼成的 196MiB `linux,ubi`（mtd-concat 驱动）
+# 打包：Device/zte-xgpon-onu-zxboot-ubi —— 内核自动封 0x99999999 槽头（pure-FIT，
+#       无 ramdisk），sysupgrade tar 里既是 stock zxboot 认的槽包，也能直接 sysupgrade
+#
+name: Build SK-D847N CM (ZX279133) ZWRT mtwifi
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+
+env:
+  REPO_URL: https://github.com/fxfall/ZWRT
+  REPO_COMMIT: d3e73022c7eadf5e5f6b7bc523175f0337638af0
+  MTWIFI_COMMIT: b9c57c7ded43
+  CONFIG_FILE: skyworth-sk-d847n.config
+  RELEASE_FILE: skyworth-sk-d847n-release.txt
+  UPLOAD_BIN_DIR: false
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        # 注意：不要 rm -rf /etc/apt/sources.list.d/*，24.04 的 runner 把主源就放在这里，
+        # 删掉之后 apt 一个包都找不到。只清第三方仓库。
+        sudo rm -f /etc/apt/sources.list.d/azure-cli.list \
+                   /etc/apt/sources.list.d/github-cli.list \
+                   /etc/apt/sources.list.d/microsoft-prod.list \
+                   /etc/apt/sources.list.d/puppet*.list \
+                   /etc/apt/sources.list.d/google*.list 2>/dev/null || true
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+        sudo -E apt-get -qq update
+        PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+          bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+          g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+          libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+          libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+          p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils qemu-utils re2c rsync \
+          scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd"
+        sudo -E apt-get -qq install -y --no-install-recommends $PKGS || true
+        for p in $PKGS; do
+          dpkg -s "$p" >/dev/null 2>&1 || sudo -E apt-get -qq install -y --no-install-recommends "$p" || echo "SKIP(不可用): $p"
+        done
+        echo "=== 核心工具自检 ==="
+        for p in build-essential gcc g++ make python3 rsync wget git flex bison libncurses-dev zlib1g-dev libssl-dev device-tree-compiler; do
+          printf "%-24s %s\n" "$p" "$(dpkg -s $p 2>/dev/null | awk '/^Status/{print $NF}')"
+        done
+        sudo -E apt-get -qq clean || true
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
+
+    - name: Clone source code at pinned commit
+      working-directory: /workdir
+      run: |
+        df -hT $PWD
+        # 完整 clone：恢复闭源 mtwifi 包需要 b9c57c7ded43 的历史
+        git clone $REPO_URL openwrt
+        cd openwrt
+        git checkout "$REPO_COMMIT"
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        echo "=== 实际源码 commit（必须等于 $REPO_COMMIT）==="
+        git log -1 --format='%H %cd %s'
+        test "$(git rev-parse HEAD)" = "$REPO_COMMIT" || { echo "FATAL: 基线提交不一致" >&2; exit 1; }
+
+    - name: Update feeds
+      run: |
+        cd openwrt
+        # OpenClash 源单独加，失败不影响主固件编译
+        echo 'src-git openclash https://github.com/vernesong/OpenClash.git' >> feeds.conf.default
+        ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: |
+        cd openwrt && ./scripts/feeds install -a || true
+        echo "=== openclash 包是否存在 ==="
+        ls -d package/feeds/openclash/* 2>/dev/null || echo "openclash feed 未装上（会自动跳过该包）"
+
+    - name: Patch LuCI wireless channel list (5G width-aware)
+      run: |
+        cd openwrt
+        JS=feeds/luci/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
+        if [ ! -f "$JS" ]; then
+          echo "::error::luci-mod-network 的 wireless.js 不存在（feeds 结构可能变了）"
+          exit 1
+        fi
+        # 注意：openwrt 是 /workdir/openwrt 的软链，`cd openwrt` 之后 `..` 会落到
+        # /workdir 而不是仓库根，所以补丁脚本必须用 $GITHUB_WORKSPACE 定位
+        PATCH="$GITHUB_WORKSPACE/cm-overlay/tools/patch-luci-wireless.py"
+        [ -f "$PATCH" ] || PATCH="$(cd .. && pwd)/cm-overlay/tools/patch-luci-wireless.py"
+        [ -f "$PATCH" ] || { echo "::error::找不到 patch-luci-wireless.py（GITHUB_WORKSPACE=$GITHUB_WORKSPACE）"; exit 1; }
+        echo "补丁脚本: $PATCH"
+        python3 "$PATCH" "$JS"
+        if command -v node >/dev/null 2>&1; then
+          node --check "$JS"
+        else
+          echo "node 不可用，跳过语法检查（补丁脚本内部已做括号配平校验）"
+        fi
+        grep -q '_wifiChannels: function' "$JS"
+        echo "LuCI 无线信道列表补丁已应用（5G 按频宽过滤 + 按值保留原选择）"
+
+    - name: Restore closed-source mtwifi driver
+      run: |
+        cd openwrt
+        # ZWRT next/master 已退役 MTK 闭源 mtwifi 驱动（kmod-zte-mt7916-mtwifi），
+        # 但它仍在历史 commit b9c57c7ded43 中（当初为 Linux 7.3 做过兼容 patch）。
+        # 从该 commit 恢复整个包目录，使 make defconfig 能识别
+        # CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi / CONFIG_PACKAGE_zte-mtwifi-support。
+        MTWIFI_COMMIT=${MTWIFI_COMMIT:-b9c57c7ded43}
+        if ! git cat-file -e "${MTWIFI_COMMIT}^{commit}" 2>/dev/null; then
+          echo "commit 不在本地历史，尝试 fetch ..."
+          git fetch --unshallow 2>/dev/null || git fetch origin "$MTWIFI_COMMIT"
+        fi
+        git checkout "$MTWIFI_COMMIT" -- package/zte/zte-mt7916-mtwifi package/zte/zte-mtwifi-support
+        echo "=== 恢复的闭源驱动文件 ==="
+        find package/zte/zte-mt7916-mtwifi -type f | sort
+        echo "=== 包元数据自检 ==="
+        grep -E 'PKG_NAME|PKG_VERSION|PKG_SOURCE|CONFLICTS|DEPENDS' package/zte/zte-mt7916-mtwifi/Makefile
+        echo "=== zte-mtwifi-support（带 preinit 的校准包）是否存在 ==="
+        ls package/zte/zte-mtwifi-support/files/
+
+    - name: Patch WEXT symbols for closed-source mtwifi
+      run: |
+        cd openwrt
+        # 失败根因：mt_wifi.ko 引用 iwe_stream_add_event / iwe_stream_add_point。
+        # 这两个符号在 Linux 7.x 里由 net/wireless/wext-compat.c 提供，编译条件
+        # 是 CONFIG_CFG80211_WEXT=y（wext-compat 隶属于 cfg80211）。
+        # 该包 Makefile 的 KCONFIG 只写了 WEXT_CORE/PROC/SPY/PRIV，漏了
+        # CFG80211 和 CFG80211_WEXT；target 的 config-7.3 又可能显式关掉
+        # CFG80211，两处叠加使 modpost 报 undefined symbol。两处都补上。
+        MK=package/zte/zte-mt7916-mtwifi/Makefile
+        python3 - "$MK" <<'PY'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        if 'CONFIG_CFG80211_WEXT' not in s:
+            s = s.replace(
+                "\tCONFIG_WEXT_PRIV=y",
+                "\tCONFIG_WEXT_PRIV=y \\\n\tCONFIG_CFG80211=y \\\n\tCONFIG_CFG80211_WEXT=y",
+                1)
+            open(p, 'w').write(s)
+            print("KCONFIG patched")
+        else:
+            print("KCONFIG already contains CFG80211_WEXT")
+        PY
+
+        # 注意：CONFIG_WIRELESS_EXT / CONFIG_WEXT_* 在 Linux 7.x 里都是没有 prompt 的
+        # 隐藏 bool，往 config-7.3 里写 =y 会被 olddefconfig 直接丢掉；真正可配置的
+        # 只有 CONFIG_CFG80211 / CONFIG_CFG80211_WEXT。legacy WEXT 靠 overlay 里的
+        # 内核补丁 cm-overlay/target/linux/zte/patches-7.3/999-sk-enable-legacy-wext.patch
+        # 给 WIRELESS_EXT / WEXT_PRIV 加 default y 打开（见下一步 overlay 自检）。
+        KCONF=target/linux/zte/zx279133/config-7.3
+        for opt in CONFIG_CFG80211 CONFIG_CFG80211_WEXT; do
+          if grep -qE "^${opt}=" "$KCONF"; then
+            sed -i "s|^${opt}=.*|${opt}=y|" "$KCONF"
+          elif grep -qE "^# ${opt} is not set" "$KCONF"; then
+            sed -i "s|^# ${opt} is not set|${opt}=y|" "$KCONF"
+          else
+            echo "${opt}=y" >> "$KCONF"
+          fi
+        done
+
+        # OpenClash 的 iptables TProxy 需要 xt_socket.ko；它由
+        # CONFIG_NETFILTER_XT_MATCH_SOCKET 提供，并依赖 NF_SOCKET_IPV4/IPV6。
+        # 这三项在 target 的 config-7.3 里默认是 not set，必须显式打开为 m。
+        for opt in CONFIG_NETFILTER_XT_MATCH_SOCKET CONFIG_NF_SOCKET_IPV4 CONFIG_NF_SOCKET_IPV6; do
+          if grep -qE "^${opt}=" "$KCONF"; then
+            sed -i "s|^${opt}=.*|${opt}=m|" "$KCONF"
+          elif grep -qE "^# ${opt} is not set" "$KCONF"; then
+            sed -i "s|^# ${opt} is not set|${opt}=m|" "$KCONF"
+          else
+            echo "${opt}=m" >> "$KCONF"
+          fi
+        done
+        echo "=== xt_socket 相关符号 ==="
+        grep -E "^CONFIG_(NETFILTER_XT_MATCH_SOCKET|NF_SOCKET_IPV4|NF_SOCKET_IPV6)=" "$KCONF" || echo "  (未找到, 将在内核 olddefconfig 后复查)"
+
+        echo "=== 闭源驱动依赖的 PCIe 必须先就位（next 自带）==="
+        ls -l target/linux/zte/patches-7.3/242-pci-zx279133-pcie.patch \
+              target/linux/zte/patches-7.3/110-pinctrl-zx279133.patch
+        grep -E '^CONFIG_PCIE_ZX279133=|^CONFIG_PCI=' "$KCONF"
+
+        echo "=== 包 KCONFIG 现状 ==="
+        sed -n '/KCONFIG:=/,/FILES:/p' "$MK"
+        echo "=== target config-7.3 无线相关现状 ==="
+        grep -nE "^CONFIG_(CFG80211|WEXT|WIRELESS_EXT)" "$KCONF"
+
+    - name: Verify 847 DTS carries zte,pcie-retrain
+      run: |
+        D=cm-overlay/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d847n-cm.dts
+        grep -q 'zte,pcie-retrain' "$D" \
+          || { echo "FATAL: 847 DTS 缺少 zte,pcie-retrain，MT7916 主 HIF 会训练不上，无线不关联" >&2; exit 1; }
+        echo "OK   847 DTS 带 zte,pcie-retrain"
+
+    - name: Apply SK-D847N CM board overlay
+      run: |
+        # cm-overlay/target/ 盖到源码树 target/：板级 DTS + 设备定义 + modules.mk + base-files
+        cp -a cm-overlay/target/. openwrt/target/
+        cd openwrt
+        chmod +x target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-sk-d849n-smp \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
+                 target/linux/zte/zx279133/base-files/etc/hotplug.d/net/30-sk-d849n-rps \
+                 target/linux/zte/zx279133/base-files/etc/hotplug.d/firmware/11-mt7916-caldata \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzz-sk-d849n-wifi \
+                 target/linux/zte/zx279133/base-files/etc/uci-defaults/98-sk-d849n-zram
+        echo "=== overlay 落地自检 ==="
+        for f in \
+          target/linux/zte/image/boards/community/skyworth_sk-d847n-cm.mk \
+          target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d847n-cm.dts \
+          target/linux/zte/modules.mk \
+          target/linux/zte/config-7.3 \
+          target/linux/zte/patches-7.3/999-sk-enable-legacy-wext.patch \
+          target/linux/zte/zx279133/base-files/etc/init.d/sk-d849n-smp ; do
+          [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
+        done
+        echo "=== 分区表关键项（kernel 32M@0x2200000 / ubiconcat0 32M + ubiconcat1 164M = 196M ubi / wlan 只读）==="
+        grep -nE 'label = "(kernel|ubi|ubiconcat0|ubiconcat1|wlan)"|reg = <0x0c400000|reg = <0x0a400000|reg = <0x02200000' \
+             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d847n-cm.dts
+        grep -q 'compatible = "mtd-concat"' \
+             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-d847n-cm.dts \
+          || { echo "FATAL: DTS 里没有 mtd-concat 节点，196M 跨段不会成立" >&2; exit 1; }
+        grep -q '^CONFIG_MTD_OF_CONCAT=y' target/linux/zte/zx279133/config-7.3 \
+          || { echo "FATAL: 内核没开 CONFIG_MTD_OF_CONCAT（mtd-concat 驱动不会编进去）" >&2; exit 1; }
+
+        # 关键：feeds install 那一步已经生成过 tmp/.config-target.in，里面没有新设备。
+        # 新加的 .mk 不会被当作依赖触发重扫，所以 defconfig 会静默掉回默认设备 sr1010。
+        # 必须手动清掉元数据缓存并重建，否则设备永远选不中。
+        echo "=== 清掉 target/package 元数据缓存并重建 ==="
+        rm -f tmp/.config-target.in tmp/.config-package.in tmp/.targetinfo tmp/.packagedeps tmp/.packagesubdirs
+        rm -rf tmp/info
+        make prepare-tmpinfo 2>&1 | tail -5
+        echo "=== 新设备是否进了元数据 ==="
+        grep -n 'DEVICE_skyworth_sk-d847n-cm' tmp/.config-target.in \
+          && echo "OK   设备 skyworth_sk-d847n-cm 已在元数据里" \
+          || { echo "FATAL: 新设备没进 .config-target.in，defconfig 必然掉回 sr1010" >&2; exit 1; }
+
+    - name: Load custom configuration
+      run: |
+        if [ -d files ]; then
+          mkdir -p openwrt/files
+          cp -a files/. openwrt/files/
+        fi
+        # 执行位兜底：git 里若丢了 +x，镜像里脚本会 Permission denied
+        chmod +x openwrt/files/sbin/wifi \
+                 openwrt/files/sbin/mtwifi_cfg \
+                 openwrt/files/sbin/l1util \
+                 openwrt/files/usr/bin/iwinfo \
+                 openwrt/files/usr/bin/kvcedit \
+                 openwrt/files/lib/wifi/mtwifi.sh \
+                 openwrt/files/lib/netifd/netifd-wireless.sh \
+                 openwrt/files/lib/netifd/wireless/mtwifi.sh \
+                 openwrt/files/lib/netifd/wireless/mac80211.sh \
+                 openwrt/files/lib/netifd/hostapd.sh \
+                 openwrt/files/lib/preinit/81_zte_mtwifi_caldata \
+                 openwrt/files/etc/hotplug.d/net/10-mtwifi-detect \
+                 openwrt/files/etc/hotplug.d/ieee80211/10-wifi-detect \
+                 openwrt/files/etc/hotplug.d/ieee80211/11-ath12k-trigger \
+                 openwrt/files/etc/rc.button/wps \
+                 openwrt/files/etc/rc.wps/40-wps_ap \
+                 openwrt/files/etc/rc.wps/50-wps_sta 2>/dev/null || true
+        [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
+        # ---- 关键软链兜底（即使 git/checkout 丢了 symlink 也补上）----
+        ln -sfn libkvcutil.so.1.0.0.0 openwrt/files/lib/libkvcutil.so.1
+        ln -sfn libubox.so.20260213 openwrt/files/lib/libubox.so.20240329
+        ln -sfn libubus.so.20251202 openwrt/files/lib/libubus.so.20250102
+
+        echo "=== 方案甲（mtwifi-cfg 整套移植）文件落地自检 ==="
+        cd openwrt
+        for f in \
+          files/sbin/wifi \
+          files/sbin/mtwifi_cfg \
+          files/sbin/l1util \
+          files/lib/netifd/netifd-wireless.sh \
+          files/lib/netifd/wireless.uc \
+          files/lib/netifd/wireless-device.uc \
+          files/lib/netifd/wireless/mtwifi.sh \
+          files/lib/netifd/wireless/mac80211.sh \
+          files/lib/netifd/hostapd.sh \
+          files/lib/wifi/mtwifi.sh \
+          files/lib/wifi/mac80211.uc \
+          files/usr/share/ucode/wifi/ap.uc \
+          files/usr/share/ucode/wifi/common.uc \
+          files/usr/share/ucode/wifi/hostapd.uc \
+          files/usr/share/ucode/wifi/iface.uc \
+          files/usr/share/ucode/wifi/netifd.uc \
+          files/usr/share/ucode/wifi/supplicant.uc \
+          files/usr/share/ucode/wifi/utils.uc \
+          files/usr/share/ucode/wifi/validate.uc \
+          files/usr/share/ucode/iwinfo.uc \
+          files/usr/share/hostap/wifi-detect.uc \
+          files/usr/share/hostap/common.uc \
+          files/usr/share/hostap/wdev.uc \
+          files/usr/share/wifi_devices.json \
+          files/usr/share/schema/wireless.wifi-device.json \
+          files/usr/share/schema/wireless.wifi-iface.json \
+          files/usr/lib/lua/l1dat_parser.lua \
+          files/usr/lib/lua/mtwifi_defs.lua \
+          files/usr/lib/lua/mtwifi_utils.lua \
+          files/usr/lib/lua/inspect.lua \
+          files/usr/lib/lua/cjson.so \
+          files/usr/lib/lua/datconf.so \
+          files/usr/bin/iwinfo \
+          files/usr/bin/kvcedit \
+          files/usr/lib/libiwinfo.so.20230701 \
+          files/usr/lib/rpcd/iwinfo.so \
+          files/lib/netifd/utils.uc \
+          files/usr/share/rpcd/ucode/luci \
+          files/lib/libkvcutil.so.1.0.0.0 \
+          files/lib/preinit/81_zte_mtwifi_caldata \
+          files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin \
+          files/etc/wireless/mt7916/DBDC_card0.dat \
+          files/etc/wireless/mt7916/mt7916-sku.dat \
+          files/etc/wireless/mt7916/mt7916-sku-bf.dat \
+          files/etc/wireless/mt7916/mt7916.dbdc.b0.dat \
+          files/etc/wireless/mt7916/mt7916.dbdc.b1.dat \
+          files/etc/wireless/l1profile.dat \
+          files/etc/config/wireless \
+          files/etc/config/network \
+          files/etc/config/dhcp \
+          files/www/luci-static/resources/network.js \
+          files/www/luci-static/resources/view/network/wireless.js ; do
+          [ -s "$f" ] && echo "OK   $f  $(stat -c%s "$f") B" || { echo "MISS $f" >&2; exit 1; }
+        done
+
+        # 关键脚本可执行位（缺 +x 时 netifd 调 /sbin/mtwifi_cfg 会 Permission denied，
+        # LuCI 上保存并应用中继/无线不生效；git 100755 + 上方 chmod 双重保证，这里硬校验）
+        for x in \
+          files/sbin/wifi \
+          files/sbin/mtwifi_cfg \
+          files/sbin/l1util \
+          files/lib/netifd/netifd-wireless.sh \
+          files/lib/netifd/wireless/mtwifi.sh \
+          files/lib/netifd/wireless/mac80211.sh \
+          files/lib/netifd/hostapd.sh \
+          files/lib/wifi/mtwifi.sh \
+          files/lib/preinit/81_zte_mtwifi_caldata \
+          files/usr/bin/iwinfo \
+          files/usr/bin/kvcedit ; do
+          [ -x "$x" ] || { echo "FATAL: $x 缺执行位（chmod +x 未生效，刷机后无线配置不生效）" >&2; exit 1; }
+        done
+        echo "关键脚本执行位 +x (OK)"
+
+        # 热重启必须先把 mt_wifi 卸掉，否则 MT7916 不复位、开机卡死在
+        # mt7916_ctrl_rxv_group -> mac_io_read32（RCU stall 整机假死）
+        SD=target/linux/zte/zx279133/base-files/etc/init.d/mtwifi-shutdown
+        [ -x "$SD" ] || { echo "FATAL: 缺停机钩子 $SD 或其执行位" >&2; exit 1; }
+        grep -q 'rmmod mt_wifi' "$SD" || { echo "FATAL: 停机钩子没卸载 mt_wifi" >&2; exit 1; }
+        grep -q 'ip link set dev' "$SD" || { echo "FATAL: 停机钩子没用 ip link down 触发驱动 close" >&2; exit 1; }
+        # 只认真正的赋值行；注释里提到 USE_PROCD 是正常的（钩子头部就在警告别写它）
+        if grep -Eq '^[[:space:]]*USE_PROCD=' "$SD"; then
+          echo "FATAL: 停机钩子里不能出现 USE_PROCD（\"0\" 也非空，rc.common 会覆盖自定义 stop）" >&2
+          exit 1
+        fi
+        grep -q 'mtwifi-shutdown enable' \
+          target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zzzz-sk-d849n-mtwifi-shutdown \
+          || { echo "FATAL: uci-defaults 没启用 mtwifi-shutdown 钩子" >&2; exit 1; }
+        echo "热重启前置卸载钩子自检 (OK)"
+
+        # 逐台校准抽取：必须先试 -o（完整 0xA0000 caldata），只试 -e 会拿到 4KiB
+        # 被尺寸判死回落到内置，导致每台机器 MAC 串成镜像里写死的那份
+        CD=files/lib/preinit/81_zte_mtwifi_caldata
+        grep -q 'for mode in -o -e' "$CD" \
+          || { echo "FATAL: 校准备份脚本没先试 -o（会回落到内置校准，MAC 串台）" >&2; exit 1; }
+        grep -q '655360' "$CD" || { echo "FATAL: 校准脚本缺 0xA0000 尺寸闸门" >&2; exit 1; }
+        grep -q 'ffffffffffff' "$CD" || { echo "FATAL: 校准脚本缺 MAC 全 0/全 FF 有效性检查" >&2; exit 1; }
+        echo "逐台校准抽取自检 (OK)"
+
+        # 旧路线残留不能混进来（否则会覆盖/顶掉新栈）
+        for old in \
+          files/usr/share/rpcd/ucode/netifd-wireless-compat \
+          files/etc/init.d/mtwifi-bootstrap \
+          files/sbin/wifi.old \
+          files/usr/sbin/sk-d849n-sync-dat \
+          files/lib/wifi/mtwifi.lua ; do
+          [ ! -e "$old" ] || { echo "FATAL: 旧路线文件仍在 files/ 里: $old" >&2; exit 1; }
+        done
+
+        # ---- 刷机后无线可用性关键修复固化自检 ----
+        # 1) libkvcutil.so.1 软链：datconf.so -> mtwifi_cfg 依赖；缺了 mtwifi_cfg 直接起不来，整机无线失效
+        [ -L files/lib/libkvcutil.so.1 ] && [ "$(readlink files/lib/libkvcutil.so.1)" = "libkvcutil.so.1.0.0.0" ] \
+          || { echo "FATAL: 缺 files/lib/libkvcutil.so.1 -> libkvcutil.so.1.0.0.0 软链（mtwifi_cfg 无法加载 datconf）" >&2; exit 1; }
+        # 2) 完整 iwinfo（含 wext/mtk 后端）+ rpcd iwinfo 插件：LuCI 无线页显示信道/速率/信号/客户端
+        [ "$(stat -c%s files/usr/lib/libiwinfo.so.20230701)" = "131125" ] \
+          || { echo "FATAL: files/usr/lib/libiwinfo.so.20230701 不是完整版(应为 131125B，含 wext 后端)" >&2; exit 1; }
+        [ "$(stat -c%s files/usr/lib/rpcd/iwinfo.so)" = "65738" ] \
+          || { echo "FATAL: files/usr/lib/rpcd/iwinfo.so 不是完整版(应为 65738B)" >&2; exit 1; }
+        [ "$(stat -c%s files/usr/bin/iwinfo)" = "66062" ] \
+          || { echo "FATAL: files/usr/bin/iwinfo 大小异常" >&2; exit 1; }
+        # 3) 上述完整库是 24.10 构建，依赖旧 soname；建软链指向本镜像的库（已验证兼容）
+        [ -L files/lib/libubox.so.20240329 ] && [ "$(readlink files/lib/libubox.so.20240329)" = "libubox.so.20260213" ] \
+          || { echo "FATAL: 缺 files/lib/libubox.so.20240329 软链" >&2; exit 1; }
+        [ -L files/lib/libubus.so.20250102 ] && [ "$(readlink files/lib/libubus.so.20250102)" = "libubus.so.20251202" ] \
+          || { echo "FATAL: 缺 files/lib/libubus.so.20250102 软链" >&2; exit 1; }
+        # 4) netifd handler_load 稳健版：原版用 mkstemp+system 重定向偶发读不到 dump，导致 mtwifi handler 未注册、无线空
+        grep -q 'readfile(tmp)' files/lib/netifd/utils.uc && grep -q 'netifd-.*dump' files/lib/netifd/utils.uc \
+          || { echo "FATAL: files/lib/netifd/utils.uc 不是稳健版 handler_load" >&2; exit 1; }
+        # 5) LuCI 无线编辑界面 Mode/Width 与 6.2 一致 + 去掉 Band(频段)选择项
+        grep -q "result.hostapd\['11ac'\] = true" files/usr/share/rpcd/ucode/luci \
+          || { echo "FATAL: files/usr/share/rpcd/ucode/luci 缺 hostapd 11ac/11ax 强制补丁" >&2; exit 1; }
+        grep -q "\['ac','ax'\]:\['n','ax'\]" files/www/luci-static/resources/network.js \
+          || { echo "FATAL: network.js mtwifi getHWModes 模式列表未按频段收紧(5G ac/ax, 2.4G n/ax)" >&2; exit 1; }
+        grep -q "'type':'hidden','class':'band'" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js Band 未改为 hidden（编辑界面仍会显示频段选择）" >&2; exit 1; }
+
+        # /sbin/wifi 必须是新栈（ubus network.wireless），不是 ZWRT 旧 Lua
+        grep -q 'network.wireless' files/sbin/wifi \
+          || { echo "FATAL: files/sbin/wifi 不是 netifd 无线版" >&2; exit 1; }
+        # mtwifi_cfg 关键补丁：htmode nil 兜底 / twt 空值 / MuMIMO / isolate
+        grep -q '_htmode = cfg.config.htmode or' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 htmode nil 兜底" >&2; exit 1; }
+        grep -q 'TWTSupport = 0' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 twt 空值兜底" >&2; exit 1; }
+        grep -q 'MuMimoDlEnable' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 MuMIMO 同步" >&2; exit 1; }
+        # LuCI：mtwifi 专属分支 + 标题/速率修正 + 加入网络直接走 lan
+        grep -q "hwtype=='mtwifi'" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 mtwifi 分支" >&2; exit 1; }
+        grep -q "MediaTek MT7916" files/www/luci-static/resources/network.js \
+          || { echo "FATAL: network.js 缺 mtwifi 标题修正" >&2; exit 1; }
+        grep -q "s.renderMoreOptionsModal(section_id)" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 mtwifi 加入网络补丁" >&2; exit 1; }
+        grep -q "uci.set('wireless',section_id,'network',nameval)" files/www/luci-static/resources/view/network/wireless.js \
+          || { echo "FATAL: wireless.js 缺 STA network 按所选网络写入补丁" >&2; exit 1; }
+
+        # 闭源 mtwifi 按 l1profile 的 0xA0000 读 EEPROM，尺寸不对会整体放弃加载
+        e=$(stat -c%s files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin)
+        [ "$e" = "655360" ] || { echo "FATAL: 内置 EEPROM 尺寸 $e != 655360" >&2; exit 1; }
+        head -c 2 files/etc/wireless/mt7916/e2p/MT7916_EEPROM.bin | od -An -tx1 | grep -q '16 79' \
+          || { echo "FATAL: 内置 EEPROM 头不是 16 79" >&2; exit 1; }
+        echo "OK   EEPROM 尺寸与魔数校验通过"
+
+        # 默认配置与真机验证一致的可用状态：双频 DBDC AP（2.4G auto/HE40，5G ch44/HE80），
+        # 不预置 STA 中继（避免旧 wifinet2 误连邻居）；LAN 192.168.1.1 + DHCPv4 server
+        grep -q "config wifi-device 'MT7916_1_1'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 MT7916_1_1" >&2; exit 1; }
+        grep -q "config wifi-device 'MT7916_1_2'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 缺 MT7916_1_2" >&2; exit 1; }
+        grep -q "option htmode 'HE40'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 2.4G 不是 HE40" >&2; exit 1; }
+        grep -q "option htmode 'HE80'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 5G 不是 HE80" >&2; exit 1; }
+        ! grep -q "config wifi-iface 'wifinet2'" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 仍残留旧 STA 中继 wifinet2" >&2; exit 1; }
+        ! grep -q "YH_5G" files/etc/config/wireless \
+          || { echo "FATAL: 默认 wireless 仍残留旧中继 SSID YH_5G" >&2; exit 1; }
+        grep -q "option ipaddr '192.168.1.1'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 缺 LAN 192.168.1.1" >&2; exit 1; }
+        ! grep -q "192.168.20.1" files/etc/config/network \
+          || { echo "FATAL: 默认 network 仍残留旧地址 192.168.20.1" >&2; exit 1; }
+        ! grep -q "config interface 'wwan'" files/etc/config/network \
+          || { echo "FATAL: 默认 network 仍残留 wwan 接口" >&2; exit 1; }
+        grep -q "option dhcpv4 'server'" files/etc/config/dhcp \
+          || { echo "FATAL: 默认 dhcp 缺 LAN DHCPv4 server" >&2; exit 1; }
+        ! grep -q "option dhcpv4 'disabled'" files/etc/config/dhcp \
+          || { echo "FATAL: 默认 dhcp 仍禁用 LAN DHCPv4" >&2; exit 1; }
+        ! sed -n "/config dhcp 'lan'/,/^$/p" files/etc/config/dhcp | grep -q "option ignore" \
+          || { echo "FATAL: 默认 dhcp lan 仍 ignore" >&2; exit 1; }
+        grep -q "network.lan.ipaddr='192.168.1.1'" target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
+          || { echo "FATAL: uci-defaults 未把 LAN 固定为 192.168.1.1（sysupgrade 后 IP 会不对）" >&2; exit 1; }
+        grep -q "dhcp.lan.dhcpv4='server'" target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zz-sk-d849n-network \
+          || { echo "FATAL: uci-defaults 未打开 LAN DHCPv4" >&2; exit 1; }
+        grep -q 'dats.HT_BSSCoexistence = 0' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 HT_BSSCoexistence 默认 0 修复" >&2; exit 1; }
+        grep -q 'cfg.config.band == "2g"' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 HT_BSSCoexistence 仅 2.4G 条件" >&2; exit 1; }
+        ! grep -q "ApCliEnable=1" files/etc/wireless/mt7916/DBDC_card0.dat \
+          || { echo "FATAL: DBDC_card0.dat 仍残留 STA ApCliEnable=1" >&2; exit 1; }
+        ! grep -q "YH_5G" files/etc/wireless/mt7916/DBDC_card0.dat \
+          || { echo "FATAL: DBDC_card0.dat 仍残留 YH_5G" >&2; exit 1; }
+        grep -q 'AutoChannelSkipList = acs_skip_list' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 channel=auto 的 ACS 跳过表（2.4G 会选到 12/13）" >&2; exit 1; }
+        grep -q 'return "12;13;"' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 的 2.4G ACS 跳过表丢失" >&2; exit 1; }
+        grep -q 'acs_pinned_channel' files/sbin/mtwifi_cfg \
+          || { echo "FATAL: mtwifi_cfg 缺 5G 160M 主信道钉定（会落到 DFS 信道）" >&2; exit 1; }
+        if command -v luac >/dev/null 2>&1; then
+          luac -p files/sbin/mtwifi_cfg || { echo "FATAL: mtwifi_cfg Lua 语法错误" >&2; exit 1; }
+          echo "OK   mtwifi_cfg Lua 语法通过"
+        else
+          echo "WARN 无 luac，跳过 mtwifi_cfg 语法检查"
+        fi
+        echo "OK   方案甲文件与默认配置自检通过"
+
+    - name: Defconfig and verify
+      run: |
+        cd openwrt
+        make defconfig
+        # dnsmasq-full 与 dnsmasq 互斥，强制后再收敛一次
+        sed -i 's/^CONFIG_PACKAGE_dnsmasq=y/# CONFIG_PACKAGE_dnsmasq is not set/' .config
+        sed -i 's/^# CONFIG_PACKAGE_dnsmasq-full is not set/CONFIG_PACKAGE_dnsmasq-full=y/' .config
+        make defconfig
+
+        echo "=========== 闭源无线链路是否齐全 ==========="
+        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wpad-openssl wireless-tools iwinfo luci-mod-network ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-uloop ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-math ucode-mod-log; do
+          printf "%-32s %s\n" "$p" "$(grep -E "^CONFIG_PACKAGE_$p=" .config || echo 'NOT SET')"
+        done
+        grep -q '^CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi=y' .config \
+          || { echo "FATAL: 闭源 mtwifi 驱动未被选中" >&2; exit 1; }
+        grep -q '^CONFIG_PACKAGE_zte-mtwifi-support=y' .config \
+          || { echo "FATAL: zte-mtwifi-support（校准/preinit）未被选中" >&2; exit 1; }
+        # 方案甲：netifd 无线脚本（/lib/netifd/wireless.uc、wifi/*.uc）跑在 ucode 上
+        grep -q '^CONFIG_PACKAGE_ucode=y' .config \
+          || { echo "FATAL: ucode 未被选中（netifd 无线脚本依赖）" >&2; exit 1; }
+        for m in ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-uloop; do
+          grep -q "^CONFIG_PACKAGE_$m=y" .config || echo "WARN: $m 未显式选中（查看是否由默认/依赖带入）"
+        done
+
+        echo "=========== 冲突检查：开源驱动必须未选中 ==========="
+        grep -E '^CONFIG_PACKAGE_kmod-mt7915e=' .config && { echo "FATAL: 误选了开源 mt7915e" >&2; exit 1; } || echo "kmod-mt7915e NOT SET (OK)"
+        grep -E '^CONFIG_PACKAGE_zte-wlan-caldata=' .config && { echo "FATAL: 与 zte-mtwifi-support 抢同一二进制" >&2; exit 1; } || echo "zte-wlan-caldata NOT SET (OK)"
+
+        echo "=========== 其余关键包 ==========="
+        for p in kmod-nft-tproxy kmod-nf-tproxy dnsmasq-full jq-full ruby ruby-yaml bash curl unzip luci-app-openclash block-mount; do
+          printf "%-32s %s\n" "$p" "$(grep -E "^CONFIG_PACKAGE_$p=" .config || echo 'NOT SET')"
+        done
+        echo "=========== 设备 ==========="
+        grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE' .config
+        grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n-cm=y' .config \
+          || { echo "FATAL: 设备 skyworth_sk-d847n-cm 未被选中" >&2; exit 1; }
+
+    # 全量编译一次要两个半小时，其中大部分是重复劳动：
+    # 每次 CI 都是全新 runner，OpenWrt 的编译产物与源码包缓存全丢。
+    # 这两个缓存让"改个 config 再编一次"从 2.5h 降到 40min 级别。
+    - name: Restore ccache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.ccache
+          openwrt/.ccache
+        key: ccache-${{ github.sha }}
+        restore-keys: |
+          ccache-
+
+    - name: Restore download cache
+      uses: actions/cache@v4
+      with:
+        path: openwrt/dl
+        key: dl-${{ hashFiles('skyworth-sk-d847n.config', '.github/workflows/build-skyworth-sk-d847n-cm.yml', 'cm-overlay/**') }}
+        restore-keys: |
+          dl-
+
+    - name: Download package
+      id: package
+      run: |
+        cd openwrt
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compile the firmware
+      id: compile
+      run: |
+        cd openwrt
+        # rust 1.96 的 Makefile 硬编码 --set=llvm.download-ci-llvm=true，
+        # 会去 ci-artifacts.rust-lang.org 下载对应 commit 的预编译 LLVM(rust-dev)，
+        # 该构建产物已被官方清理(404)，导致 host-compile 失败。
+        RUST_MK="feeds/packages/lang/rust/Makefile"
+        if [ -f "$RUST_MK" ]; then
+          sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RUST_MK"
+          echo "=== patched rust Makefile ==="
+          grep -n 'download-ci-llvm' "$RUST_MK"
+        else
+          echo "WARN: $RUST_MK not found, skip patch"
+        fi
+        echo -e "$(nproc) thread compile"
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "status=success" >> $GITHUB_OUTPUT
+        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+
+    - name: Build whole-UBI image (stock shell direct flash)
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        cd openwrt
+        IMG=$(ls bin/targets/*/*/*-squashfs-sysupgrade.bin 2>/dev/null | head -1)
+        [ -n "$IMG" ] || { echo "::error::没有 sysupgrade 包，无法生成整块 UBI"; exit 1; }
+        BD=$(tar tf "$IMG" | grep -m1 '^sysupgrade-[^/]*/$'); BD=${BD%/}
+        OUT="$(dirname "$IMG")/$(basename "$IMG" -squashfs-sysupgrade.bin)-rootfs.ubi"
+        TMP=$(mktemp -d)
+        tar xOf "$IMG" "$BD/root" > "$TMP/root.squashfs"
+        ls -l "$TMP/root.squashfs"
+        # rootfs_data 空卷要用 mkfs.ubifs 造一个"已格式化的空 UBIFS"（零长文件会被
+        # ubinize 判 empty file）。ubinize/mkfs.ubifs 同属 host mtd-utils，缺了就先补装。
+        for t in ubinize mkfs.ubifs; do
+          [ -x "staging_dir/host/bin/$t" ] && continue
+          echo "staging 里缺 $t，尝试单独构建 host mtd-utils"
+          make tools/mtd-utils/install V=s 2>&1 | tail -20 || true
+          break
+        done
+        ls -l staging_dir/host/bin/ | grep -E 'ubinize|mkfs\.(ubifs|jffs2)' || true
+        sh target/linux/zte/scripts/d849n-mkubi.sh "$PWD/staging_dir/host" "$TMP/root.squashfs" "$OUT" 0xc400000 0x20000 2048
+        ls -lh "$OUT"
+        echo "UBI_IMG=$OUT" >> "$GITHUB_ENV"
+
+    - name: Verify single-slot packaging (0x99999999 kernel slot)
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        cd openwrt
+        IMG=$(ls bin/targets/*/*/*-squashfs-sysupgrade.bin bin/targets/*/*/*-sysupgrade.bin 2>/dev/null | head -1)
+        echo "sysupgrade 包: $IMG"
+        [ -n "$IMG" ] || { echo "::error::没有产出 sysupgrade 包"; exit 1; }
+        BD=$(tar tf "$IMG" | grep -m1 '^sysupgrade-[^/]*/$'); BD=${BD%/}
+        echo "board dir: $BD"
+
+        cat > /tmp/gate.py <<'PYEOF'
+        import struct, sys
+
+        def types_of(fit):
+            h = struct.unpack('>9I', fit[4:40])
+            off_s, off_str, sz_str, sz_st = h[1], h[2], h[7], h[8]
+            st = fit[off_s:off_s + sz_st]; sb = fit[off_str:off_str + sz_str]
+            types, p = [], 0
+            while p + 4 <= len(st):
+                tok = struct.unpack('>I', st[p:p + 4])[0]; p += 4
+                if tok == 1:
+                    p = (st.index(b'\0', p) + 4) & ~3
+                elif tok == 2:
+                    pass
+                elif tok == 9:
+                    break
+                elif tok == 3:
+                    ln, noff = struct.unpack('>II', st[p:p + 8]); p += 8
+                    v = st[p:p + ln]; p = (p + ln + 3) & ~3
+                    e = sb.index(b'\0', noff)
+                    if sb[noff:e] == b'type':
+                        types.append(v.rstrip(b'\0').decode())
+                elif tok == 4:
+                    p = (p + 3) & ~3
+                else:
+                    break
+            return types
+
+        def load(path):
+            d = open(path, 'rb').read()
+            if d[:16] == bytes.fromhex('999999994444444455555555aaaaaaaa'):
+                n = struct.unpack('<I', d[0x58:0x5c])[0]
+                return d[0x1e0:0x1e0 + n], True
+            return d, False
+
+        mode, path = sys.argv[1], sys.argv[2]
+
+        if mode == 'ubi':
+            blob = open(path, 'rb').read()
+            magic = blob[:4] == b'UBI#'
+            r1 = b'rootfs\x00' in blob
+            r2 = b'rootfs_data\x00' in blob
+            print("UBI magic=%s rootfs卷=%s rootfs_data卷=%s 大小=%d" % (blob[:4].decode('latin1'), r1, r2, len(blob)))
+            sys.exit(0 if (magic and r1 and r2) else 1)
+
+        fit, wrapped = load(path)
+        if fit[:4] != b'\xd0\x0d\xfe\xed':
+            print("ERR: 不是有效 FIT (%s)" % fit[:4].hex()); sys.exit(2)
+        t = types_of(fit)
+        rd = 'ramdisk' in t
+        print("%s: 槽头=%s FIT=%d字节 节点=%s 含ramdisk=%s" %
+              (path.split('/')[-1], "有" if wrapped else "无", len(fit), t, "是" if rd else "否"))
+        if mode == 'kernel':
+            sys.exit(0 if (wrapped and not rd) else 1)
+        if mode == 'initramfs':
+            sys.exit(0 if (wrapped and rd) else 1)
+        sys.exit(2)
+        PYEOF
+
+        echo "--- 1) 正式内核：必须带 0x99999999 槽头，且不含 ramdisk ---"
+        tar xOf "$IMG" "$BD/kernel" > /tmp/slot_kernel.bin
+        ls -l /tmp/slot_kernel.bin
+        python3 /tmp/gate.py kernel /tmp/slot_kernel.bin || {
+          echo "::error::正式内核不合格：要么没槽头（zxboot 不认→回原厂），要么带了 ramdisk（会永远停在内存模式）"; exit 1; }
+
+        echo "--- 2) rootfs 必须是 squashfs ---"
+        RMAGIC=$(tar xOf "$IMG" "$BD/root" 2>/dev/null | head -c 4 | hexdump -v -e '1/1 "%02x"')
+        echo "root magic: $RMAGIC (squashfs=68737173)"
+        [ "$RMAGIC" = "68737173" ] || { echo "::error::rootfs 不是 squashfs"; exit 1; }
+
+        echo "--- 3) 内存引导包：必须带槽头，且必须带 ramdisk ---"
+        INIT=$(ls bin/targets/*/*/*-initramfs*.itb bin/targets/*/*/*-initramfs*.bin 2>/dev/null | head -1)
+        [ -n "$INIT" ] || { echo "::error::没有 initramfs 产物（CONFIG_TARGET_ROOTFS_INITRAMFS 没生效？）"; exit 1; }
+        ls -lh "$INIT"
+        python3 /tmp/gate.py initramfs "$INIT" || {
+          echo "::error::内存引导包不合格：要么没槽头（写 kernel1 不启动），要么没 ramdisk（进去是空壳）"; exit 1; }
+
+        echo "--- 4) 整块 UBI 镜像（原厂 shell 直刷）---"
+        UBI="${UBI_IMG:-}"
+        [ -n "$UBI" ] && [ -f "$UBI" ] || UBI=$(ls bin/targets/*/*/*-rootfs.ubi 2>/dev/null | head -1)
+        [ -n "$UBI" ] && [ -f "$UBI" ] || { echo "::error::没有 rootfs.ubi 产物"; exit 1; }
+        ls -lh "$UBI"
+        python3 /tmp/gate.py ubi "$UBI" || { echo "::error::整块 UBI 镜像不合格，别拿它直刷"; exit 1; }
+
+        echo "=== 全部闸门通过 ==="
+
+    - name: Verify closed-source wifi landed in the image
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        cd openwrt
+        echo "=== 是否真的产生了闭源驱动的内核模块 ==="
+        find build_dir -name 'mt_wifi*.ko' -o -name 'mtk_wifi*.ko' 2>/dev/null | head -20
+        grep -E 'mt_wifi|mt7916-mtwifi|zte-mtwifi' bin/targets/*/*/*.manifest || echo "manifest 里没有 mtwifi（异常）"
+        grep -E 'mt7915e|mt76' bin/targets/*/*/*.manifest && echo "警告: manifest 里出现了开源 mt76 栈" || echo "开源 mt76 栈未出现 (OK)"
+
+        echo ""
+        echo "=== 内核符号覆盖是否真的生效（generic 里这些本来是 not set）==="
+        KCFG=$(find build_dir -path '*linux-zte_zx279133/linux-*/.config' 2>/dev/null | head -1)
+        echo "kernel config: $KCFG"
+        for s in CONFIG_INET_DIAG CONFIG_IP_SET CONFIG_NETFILTER_XT_TARGET_TPROXY \
+                 CONFIG_NETFILTER_XT_TARGET_REDIRECT CONFIG_NETFILTER_XT_MATCH_SOCKET \
+                 CONFIG_NETFILTER_XT_MATCH_IPRANGE CONFIG_BRIDGE_NETFILTER CONFIG_TCP_CONG_BBR CONFIG_TUN; do
+          v=$(grep -E "^$s=" "$KCFG" 2>/dev/null | tail -1)
+          echo "  ${v:-$s 未生效(仍是 not set)}"
+        done
+        echo "--- legacy WEXT 是否真的进了内核（iwinfo / iwpriv / LuCI 全靠它）---"
+        # Linux 7.x 把 WIRELESS_EXT / WEXT_PRIV 做成了无 prompt 的隐藏符号，
+        # 默认恒为 n：net_device 没有 wireless_handlers 字段，闭源 mt_wifi 无法注册
+        # iw_handler 表，于是 iwconfig 报 no wireless extensions、iwpriv 报
+        # no private ioctls、/proc/net/wireless 只有表头、LuCI 显示"设备未激活"。
+        for s in CONFIG_WIRELESS_EXT CONFIG_WEXT_CORE CONFIG_WEXT_PROC CONFIG_WEXT_PRIV; do
+          v=$(grep -E "^$s=" "$KCFG" 2>/dev/null | tail -1)
+          case "$v" in
+            "$s=y") echo "  $v" ;;
+            *) echo "  FATAL: $s 没生效（实际 '$v'），WEXT 仍是死的，固件不产出" >&2
+               exit 1 ;;
+          esac
+        done
+        echo "  legacy WEXT 开关全部 y (OK)"
+
+        echo "--- 关键 .ko 是否真的编出来 ---"
+        for ko in xt_TPROXY xt_REDIRECT xt_iprange xt_socket ip_set inet_diag br_netfilter tcp_bbr tun; do
+          hit=$(find build_dir -name "${ko}.ko" 2>/dev/null | head -1)
+          echo "  ${hit:-$ko.ko 没编到}"
+        done
+
+        echo ""
+        echo "=== 运行时关键包硬校验（缺一个就让构建失败，不产出残废固件）==="
+        MANIFEST=$(ls bin/targets/*/*/*.manifest | head -1)
+        echo "manifest: $MANIFEST"
+        MISSING=""
+        # 闭源无线 + 中继桥接
+        # 注：CONFIG_BRIDGE 是内建的，没有 kmod-bridge 包；桥接命令来自 ip-bridge
+        for p in kmod-zte-mt7916-mtwifi zte-mtwifi-support wireless-tools wpad-openssl \
+                 ip-bridge kmod-br-netfilter kmod-nft-bridge luci-lib-nixio ucode; do
+          grep -q "^$p " "$MANIFEST" || MISSING="$MISSING $p"
+        done
+        # OpenClash: TUN 模式 + Fake-IP 模式依赖
+        # 注：本树 tun.ko 由 ZTE 的 kmod-npu-tun 提供；nft 侧只有 tproxy/nat/socket，没有 nft-redir
+        for p in kmod-npu-tun kmod-inet-diag dnsmasq-full luci-app-openclash ip-full \
+                 kmod-nft-tproxy kmod-nft-nat kmod-nft-socket kmod-nf-socket \
+                 iptables-nft iptables-mod-extra iptables-mod-tproxy iptables-mod-ipopt \
+                 iptables-mod-nat-extra iptables-mod-filter iptables-mod-iprange \
+                 iptables-mod-conntrack-extra kmod-ipt-ipset ipset \
+                 curl bash jq-full ruby ruby-yaml unzip; do
+          grep -q "^$p " "$MANIFEST" || MISSING="$MISSING $p"
+        done
+
+        if [ -n "$MISSING" ]; then
+          echo "::error::固件缺少关键运行包:$MISSING"
+          echo "缺少的包清单:$MISSING"
+          echo "--- 这些包没进镜像, 说明依赖或内核符号不满足, 必须修正后再刷机 ---"
+          exit 1
+        fi
+        echo "全部关键包已进镜像 (OK)"
+
+        echo ""
+        echo "=== 镜像 rootfs 关键脚本执行位校验（防止 /sbin/mtwifi_cfg 变成 644 导致 LuCI 配置不生效）==="
+        ROOTFS_CFG=$(find build_dir -path '*/root-*/sbin/mtwifi_cfg' 2>/dev/null | head -1)
+        if [ -n "$ROOTFS_CFG" ]; then
+          RF=$(dirname "$(dirname "$ROOTFS_CFG")")
+          echo "  rootfs: $RF"
+          for f in sbin/mtwifi_cfg sbin/wifi sbin/l1util lib/netifd/wireless/mtwifi.sh lib/netifd/netifd-wireless.sh; do
+            [ -x "$RF/$f" ] && echo "  +x $f (OK)" || { echo "::error::镜像 rootfs 中 /$f 缺少执行位（刷机后无线/中继配置不会生效）" >&2; exit 1; }
+          done
+        else
+          echo "  WARN: 未在 build_dir 找到已装配 rootfs 的 sbin/mtwifi_cfg，跳过权限校验"
+        fi
+
+    - name: Check space usage
+      if: (!cancelled())
+      run: df -hT
+
+    - name: Upload bin directory
+      uses: actions/upload-artifact@main
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      with:
+        name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: openwrt/bin
+
+    - name: Organize files
+      id: organize
+      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      run: |
+        cd openwrt/bin/targets/*/*
+        rm -rf packages
+        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
+        echo "status=success" >> $GITHUB_OUTPUT
+        ls -lh
+
+    - name: Upload firmware directory
+      uses: actions/upload-artifact@main
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      with:
+        name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.FIRMWARE }}
+
+    - name: Generate release tag
+      id: tag
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      run: |
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")-d847n-cm-mtwifi" >> $GITHUB_OUTPUT
+        cat > "${RELEASE_FILE}" <<'EOF'
+        SK-D849N **CM（移动版）** ZWRT 7.3 固件 —— **MTK 闭源 mtwifi 驱动**
+
+        - 无线：kmod-zte-mt7916-mtwifi（MTK 闭源），网卡走 SoC 自带 PCIe（242-pci-zx279133-pcie + pinctrl 110）
+        - 无线用户态（方案甲）：整套移植自 6.2（KST-WF3000A / ImmortalWrt 24.10）的 mtwifi-cfg 栈：
+          netifd 无线框架（/lib/netifd/wireless.uc + /lib/netifd/wireless/mtwifi.sh）、/sbin/mtwifi_cfg、/sbin/l1util、
+          wifi-scripts ucode（/usr/share/ucode/wifi/*）、hostap/wifi-detect、25.12 LuCI mtwifi 专属字段与标题/速率修正
+        - 双频 DBDC：MT7916_1_1=rax0(2.4G, 自动信道/HE40) / MT7916_1_2=ra0(5G, ch44/HE80)；默认双频 AP（不预置 STA 中继），
+          LuCI 无线编辑界面模式/宽度与 6.2 一致（2.4G: N/AX, 20/40MHz；5G: AC/AX, 20/40/80/160MHz），无频段下拉
+        - 默认 LAN=192.168.1.1/24 且开启 DHCPv4 server（192.168.1.100-249）
+        - 校准：优先从只读 "wlan" 分区抽本机 4K EEPROM；抽不到用内置 mt7916_eeprom_default.bin 兜底，
+          并保证 /etc/wireless/l1profile.dat 与 e2p/MT7916_EEPROM.bin 就位
+        - 分区：**单槽 + 196M 跨段 concat**——u-boot/others/tags/usercfg/middleware/wlan 原位只读保留
+        - 只写 kernel1 (32M@0x2200000) 与一块 **196M 跨段 UBI**：
+          ubiconcat0 32M @0x200000（回收原厂 kernel0）+ ubiconcat1 164M @0x5c00000
+          （phoneapp0/1+osgi0/1+plugin_data+awifi），mtd-concat 拼成 reg <0x0 0xc400000>
+        - 代价：kernel0 报命槽不再存在，回原厂要靠备份的 kernel0 + others 0x2c 写 0 回灌
+        - 内核自带 **0x99999999 槽头**（pure-FIT，无 ramdisk）——这是 stock zxboot 唯一认的格式，刷完直接自启动
+
+        刷写（设备已在跑【同一 196M 布局】的 ZWRT 时，不用 TTL）：
+        `sysupgrade -n /tmp/<本包>-squashfs-sysupgrade.bin`
+
+        注意：156M ↔ 196M 布局之间**不能** sysupgrade。sysupgrade 按运行内核的 mtd 表写卷，
+        156M 系统会把 rootfs 写到 0x6000000，而 196M 内核去 0x200000 找 ubi → 起不来。
+        换布局只能：备份 kernel0 → 196M initramfs 写进 kernel1 → others 0x2c='1' 重启 →
+        内存系统里整块 ubiformat 196M 盘并写 rootfs/内核槽（刷机工具菜单 4 → 5）。
+
+        刷写（设备还在原厂系统时，不用内存系统）：
+        原厂 shell（U 盘触发 2323）里直接裸写整块 UBI 镜像：
+        `nandwrite -p /dev/mtd<ubi分区> <本包>-rootfs.ubi`
+        再把 others 分区 offset 0x2c 写成 ASCII '1'（走 kernel1），重启即进新系统。
+        注：rootfs.ubi = rootfs(30M squashfs) + rootfs_data(已格式化的空 UBIFS，mkfs.ubifs 生成)，
+            容量按 90% 预算声明，首启后可用 ubirmvol/ubimkvol -m 扩到全量。
+
+        修复（2026-12-20）：
+        - 默认 LAN IP 192.168.1.1/24 + DHCPv4 server（首次刷机与 sysupgrade 保留配置后都由 uci-defaults 统一）
+        - 默认无线配置与验证通过的真机一致：2.4G auto/HE40 + 5G ch44/HE80，双频 AP；清理旧 STA 中继 wifinet2/YH_5G 与 wwan 残留
+        - 补 /lib/libkvcutil.so.1 软链（mtwifi_cfg 依赖 datconf.so 必须的 soname，缺了刷机后无线全无）
+        - 换回完整 libiwinfo.so.20230701(含 wext) + rpcd iwinfo.so：LuCI 无线页恢复信道/速率/信号/加密/客户端显示
+        - netifd utils.uc handler_load 稳健化：修复开机偶发读不到 mtwifi.sh dump 导致无线不启动
+        - mtwifi_cfg 修复 2.4G 40MHz 回落（HT_BSSCoexistence 默认 0，仅 2.4G 无 noscan 时置 1）并交叉同步 VHT_BW/DBDC_card0.dat
+        - LuCI：强制 hostapd/wpasupplicant 11ac/11ax 特性；mtwifi 模式列表按频段收紧（2.4G N/AX、5G AC/AX）；去除无线编辑界面频段项
+
+        【单槽方案 · 三个产物怎么用】
+        1) -squashfs-sysupgrade.bin —— **日常升级**。内核已封 0x99999999 槽头，
+           在已有【196M 布局】ZWRT 系统里 `sysupgrade -n` 直接刷；卷建在 196M 跨段 UBI 上。
+        2) -initramfs*.itb —— **首次安装 / 救砖引导**（同样封了槽头，可直接写 kernel1）。
+           流程：nandwrite 写 kernel1 → others offset 0x2c 写 '1' → 重启
+                → 进内存系统（此时 DTS 已是 196M 跨段分区）
+                → 里面 `sysupgrade -n <上面那个 sysupgrade.bin>` 或手建盘
+           注意：它的 DTS 与正式固件完全一致，所以"先引导、后建盘"不会出现分区表错位。
+        3) -rootfs.ubi —— **原厂系统直刷**（原厂没有 ubiformat/ubimkvol，只有 nandwrite）：
+           `nandwrite -p /dev/mtd<ubi分区> <本包>-rootfs.ubi` + others 写 '1' 重启。
+
+        救砖：U-Boot 里 tftp 起 initramfs.itb；默认 LAN 192.168.1.1，root 无密码。
+        EOF
+        echo "status=success" >> $GITHUB_OUTPUT
+
+    - name: Upload firmware to release
+      uses: softprops/action-gh-release@v2
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        body_path: ${{ env.RELEASE_FILE }}
+        files: ${{ env.FIRMWARE }}/*
+
+    - name: Delete workflow runs
+      uses: Mattraks/delete-workflow-runs@main
+      with:
+        retain_days: 0
+        keep_minimum_runs: 2
+
+    - name: Remove old Releases
+      uses: dev-drprasad/delete-older-releases@master
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      with:
+        keep_latest: 12
+        delete_tags: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
