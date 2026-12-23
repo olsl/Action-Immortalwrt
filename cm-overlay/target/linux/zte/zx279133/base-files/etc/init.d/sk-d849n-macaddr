@@ -1,0 +1,135 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Seed the factory base MAC onto the wired GE ports of the Skyworth
+# SK-D849N / SK-D847N (ZTE ZX279133) ONUs.
+#
+# Why this is needed
+# ------------------
+#  * The factory base MAC is stored in the read-only "others" partition, inside
+#    the U-Boot env blob at offset 0 of the first erase block:
+#         UpModeInfo=0x...,BootImageNum=0x...,...,ethaddr=B8:8E:B0:9A:8E:97,...
+#    i.e. plain ASCII at offset 0x66 (17 bytes).
+#  * The zx279133 direct-GE driver never reads it: there is no nvmem cell and no
+#    local-mac-address in the DT, and U-Boot does not pass ethaddr= on the
+#    kernel command line either. Result: after a flash every lan* port comes up
+#    with its own random, locally-administered MAC (e.g. 16:5a:bd:xx:xx:xx).
+#  * The generic ZWRT helper cannot fill the gap on these units: zte-ponctl
+#    apply-mac reads the JFFS2 "paramtag" file out of "parameter tags", and on
+#    Skyworth boards that file only carries the model tag (TAGH0201 tag 0x0887,
+#    "SK-D849N") with no MAC in it, so it bails out with
+#    "valid factory MAC unavailable in parameter tags".
+#  * MT7916 keeps its own factory MACs in the RF calibration EEPROM (that is why
+#    wireless is correct while wired is not), so nothing here touches ra0/rax0.
+#
+# What this does
+# --------------
+#  lan1 = base + 0
+#  lan2 = base + 1
+#  lan3 = base + 2
+#  lan4 = base + 3
+#
+#  Same base value U-Boot itself uses, so the wired ports end up with the MACs
+#  the stock firmware would hand out.
+#
+#  The addresses are applied to the netdevs only, right after kmodloader and
+#  strictly before netifd (START=15 < network=20), and they are never written
+#  into UCI: a macaddr the user puts in /etc/config/network still wins because
+#  netifd applies it later, and nothing is lost across sysupgrade -c.
+#
+#  br-lan needs no explicit MAC - a Linux bridge inherits lan1's address.
+
+START=15
+
+board_ok() {
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+	skyworth,sk-d849n*) return 0 ;;
+	esac
+	return 1
+}
+
+# Find the read-only "others" partition by name in /proc/mtd.
+find_others_mtd() {
+	local line dev name
+
+	while read -r line; do
+		case "$line" in
+		mtd[0-9]*:*) ;;
+		*) continue ;;
+		esac
+		dev="${line%%:*}"
+		name="${line#*\"}"
+		name="${name%%\"*}"
+		[ "$name" = "others" ] || continue
+		printf '/dev/%s\n' "$dev"
+		return 0
+	done < /proc/mtd
+	return 1
+}
+
+# Pull ethaddr= out of the first 128 bytes of the env blob.
+read_base_mac() {
+	local dev="$1" raw mac
+
+	raw="$(dd if="$dev" bs=1 count=128 2>/dev/null | tr -d '\000\377')"
+	mac="$(printf '%s' "$raw" | sed -n 's/.*ethaddr=\([0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]\).*/\1/p')"
+	[ -n "$mac" ] || return 1
+
+	printf '%s' "$mac" | tr 'a-f' 'A-F'
+}
+
+mac_is_usable() {
+	case "$1" in
+	??:??:??:??:??:??) ;;
+	*) return 1 ;;
+	esac
+	case "$1" in
+	00:00:00:00:00:00|FF:FF:FF:FF:FF:FF) return 1 ;;
+	esac
+	# first octet, second nibble must be even (bit 0 clear = unicast)
+	case "$1" in
+	[0-9A-Fa-f][13579bBdDfF]:*) return 1 ;;
+	esac
+	return 0
+}
+
+start() {
+	local mtd base n port mac
+
+	board_ok || return 0
+
+	mtd="$(find_others_mtd)" || {
+		logger -t sk-d849n-macaddr "no others partition found, wired MACs left alone"
+		return 0
+	}
+
+	base="$(read_base_mac "$mtd")" || {
+		logger -t sk-d849n-macaddr "no ethaddr in $mtd, wired MACs left alone"
+		return 0
+	}
+
+	if ! mac_is_usable "$base"; then
+		logger -t sk-d849n-macaddr "ethaddr '$base' in $mtd is not a usable unicast MAC, skipped"
+		return 0
+	fi
+
+	. /lib/functions/system.sh
+
+	n=0
+	for port in lan1 lan2 lan3 lan4; do
+		[ -e "/sys/class/net/$port" ] || continue
+		mac="$(macaddr_add "$base" "$n")"
+		if [ -n "$mac" ] && ip link set dev "$port" address "$mac" 2>/dev/null; then
+			logger -t sk-d849n-macaddr "$port <- $mac (base $base from $mtd)"
+		else
+			logger -t sk-d849n-macaddr "failed to set $port to $mac"
+		fi
+		n=$((n + 1))
+	done
+
+	return 0
+}
+
+boot() {
+	start
+}
