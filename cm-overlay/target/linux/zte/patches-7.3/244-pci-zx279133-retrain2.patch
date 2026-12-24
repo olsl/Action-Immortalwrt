@@ -1,0 +1,146 @@
+From: olsl <olsl@users.noreply.github.com>
+Subject: [PATCH] pci: zx279133: make zte,pcie-retrain actually restart the LTSSM
+
+v1 of this work (243) was a no-op: it wrote LTSSM_EN=1 into a bit that was
+already 1, so the RC state machine never left Polling.Compliance and the
+three attempts on hardware produced three identical snapshots:
+
+  pcie-retrain attempt 1: link_up=0 ltssm_raw=3 csr=0x00000000
+  pcie-retrain attempt 2: link_up=0 ltssm_raw=3 csr=0x00000000
+  pcie-retrain attempt 3: link_up=0 ltssm_raw=3 csr=0x00000000
+
+Replace it with a helper that forces the enable bit low (and reads it back,
+so the posted write really lands) before re-enabling it, and try five reset
+recipes in a single boot, so a marginal second RC costs one flash instead of
+one build per guess:
+
+  1. PERST# low 100 ms (LTSSM off) -> LTSSM on -> PERST# high
+  2. PERST# low  20 ms (LTSSM off) -> LTSSM on -> PERST# high
+  3. PERST# low 100 ms -> PERST# high -> LTSSM on
+  4. LTSSM off 10 ms -> on, partner untouched
+  5. LTSSM off 100 ms -> on, partner untouched
+
+Every attempt logs its name, the APP_CTRL/PERST read-backs before and after,
+the raw LTSSM field and the CSR link status, so a remaining failure says
+whether the partner is held in reset or simply never transmits TS1.
+
+--- a/drivers/pci/controller/dwc/pcie-zx279133.c
++++ b/drivers/pci/controller/dwc/pcie-zx279133.c
+@@ -946,6 +946,24 @@
+ 	dw_pcie_dbi_ro_wr_dis(pci);
+ }
+ 
++/*
++ * zte,pcie-retrain helper: the RC's LTSSM only restarts from Detect when the
++ * enable bit is seen to drop and come back. Writing 1 into an already-set bit
++ * is a no-op, which is why the first cut of this work never changed anything.
++ */
++static void zx279133_pcie_ltssm_set(struct zx279133_pcie *pcie, bool on)
++{
++	u32 val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++
++	if (on)
++		val |= ZX_PCIE_CSR_LTSSM_EN;
++	else
++		val &= ~ZX_PCIE_CSR_LTSSM_EN;
++	writel(val, pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++	/* flush the posted write so the next read shows the real state */
++	(void)readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++}
++
+ static int zx279133_pcie_start_link(struct dw_pcie *pci)
+ {
+ 	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
+@@ -981,6 +999,92 @@
+ 		msleep(100);
+ 	}
+ 
++	/*
++	 * zte,pcie-retrain: retry this lane with several plausible reset recipes
++	 * in one boot, so a marginal second RC costs at most one flash instead of
++	 * one build per guess. Every attempt really restarts the LTSSM (enable bit
++	 * forced low first) and leaves a full register trace behind.
++	 */
++	if (of_property_read_bool(pci->dev->of_node, "zte,pcie-retrain") &&
++	    !zx279133_pcie_link_up(pci)) {
++		static const struct {
++			const char *name;
++			unsigned int hold_ms;
++			bool use_perst;
++			bool release_before_ltssm;
++		} tries[] = {
++			{ "perst100-ltssm-after",  100, true,  false },
++			{ "perst20-ltssm-after",    20, true,  false },
++			{ "perst100-ltssm-before", 100, true,  true  },
++			{ "ltssm-only-10ms",        10, false, true  },
++			{ "ltssm-only-100ms",      100, false, true  },
++		};
++		unsigned int attempt;
++
++		for (attempt = 0; attempt < ARRAY_SIZE(tries); attempt++) {
++			const char *name = tries[attempt].name;
++			bool up = false;
++			u32 perst, dbg;
++
++			dev_info(pci->dev,
++				 "pcie-retrain[%u/%zu] %s start: app=0x%08x perst=0x%08x\n",
++				 attempt + 1, ARRAY_SIZE(tries), name,
++				 readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL),
++				 readl(pcie->sys_base + pcie->perst_off));
++
++			/* 1. Force the enable bit low so the LTSSM really restarts */
++			zx279133_pcie_ltssm_set(pcie, false);
++
++			/* 2. Optionally hold the partner in reset for a while */
++			if (tries[attempt].use_perst) {
++				perst = readl(pcie->sys_base + pcie->perst_off);
++				writel(perst & ~ZX_SYS_PERST_RELEASE,
++				       pcie->sys_base + pcie->perst_off);
++			}
++			msleep(tries[attempt].hold_ms);
++
++			/* 3. Release the partner first if this recipe wants it that way */
++			if (tries[attempt].use_perst &&
++			    tries[attempt].release_before_ltssm) {
++				perst = readl(pcie->sys_base + pcie->perst_off);
++				writel(perst | ZX_SYS_PERST_RELEASE,
++				       pcie->sys_base + pcie->perst_off);
++				usleep_range(1000, 1200);
++			}
++
++			/* 4. Restart the RC state machine */
++			zx279133_pcie_ltssm_set(pcie, true);
++
++			/* 5. Release the partner if it is still held */
++			if (tries[attempt].use_perst &&
++			    !tries[attempt].release_before_ltssm) {
++				usleep_range(1000, 1200);
++				perst = readl(pcie->sys_base + pcie->perst_off);
++				writel(perst | ZX_SYS_PERST_RELEASE,
++				       pcie->sys_base + pcie->perst_off);
++			}
++
++			/* 6. Give the link 300 ms to come up */
++			read_poll_timeout(zx279133_pcie_link_up, up, up,
++					  1000, 300000, false, pci);
++
++			dbg = dw_pcie_readl_dbi(pci, PCIE_PORT_DEBUG0);
++			dev_info(pci->dev,
++				 "pcie-retrain[%u/%zu] %s: link_up=%d ltssm=%u csr=0x%08x app=0x%08x perst=0x%08x\n",
++				 attempt + 1, ARRAY_SIZE(tries), name,
++				 zx279133_pcie_link_up(pci),
++				 (unsigned int)FIELD_GET(PORT_LOGIC_LTSSM_STATE_MASK, dbg),
++				 readl(pcie->csr_base + ZX_PCIE_CSR_LINK_STATUS),
++				 readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL),
++				 readl(pcie->sys_base + pcie->perst_off));
++
++			if (zx279133_pcie_link_up(pci))
++				break;
++
++			msleep(20);
++		}
++	}
++
+ 	return 0;
+ }
+ 
