@@ -81,6 +81,7 @@ jobs:
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
+        rm -f openwrt/files/lib/libubox.so.20240329 openwrt/files/lib/libubus.so.20250102
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
         chmod +x $DIY_P2_SH
         cd openwrt
