@@ -80,8 +80,10 @@ jobs:
          
     - name: Load custom configuration
       run: |
-        [ -e files ] && mv files openwrt/files
-        rm -f openwrt/files/lib/libubox.so.20240329 openwrt/files/lib/libubus.so.20250102
+        # Use the files/ snapshot from reference run 36578470926 (KST-WF3000A v2).
+        # The global files/ directory now carries D849N-only customizations;
+        # do not inherit them for 360T7.
+        [ -e files-360t7-v2 ] && mv files-360t7-v2 openwrt/files
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
         chmod +x $DIY_P2_SH
         cd openwrt
