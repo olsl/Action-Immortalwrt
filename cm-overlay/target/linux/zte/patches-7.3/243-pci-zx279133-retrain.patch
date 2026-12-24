@@ -1,0 +1,91 @@
+From: olsl <olsl@users.noreply.github.com>
+Subject: [PATCH] pci: zx279133: implement zte,pcie-retrain for the second RC lane
+
+The DT comment on the SK-D847N CM board has always advertised that
+"zte,pcie-retrain" makes start_link() re-pulse PERST# and retry the link,
+but no code ever consumed the property, so flashing a build that carries
+it changed nothing.
+
+On dual-RC MT7916 boards the second lane's partner (master HIF
+14c3:7906) gets its PERST# released by the *first* RC's SerDes init
+(long before this RC enables its own LTSSM), so it can burn through
+detect/poll and park in Polling. Both ends then stay desynchronised:
+the kernel only prints "Device found, but not active" and the closed
+source mtwifi never gets its master HIF, which means no ra0/rax0.
+
+Implement the promised behaviour, gated by the DT property so boards
+without it (SK-D849N CM) keep the old sequence untouched:
+
+  - assert this RC's PERST#
+  - enable LTSSM before releasing PERST#
+  - release PERST#, then poll link up for up to 200 ms
+  - up to 3 attempts, each logging link_up, the raw LTSSM field and the
+    CSR link status, so a failed bring-up stays diagnosable
+
+--- a/drivers/pci/controller/dwc/pcie-zx279133.c
++++ b/drivers/pci/controller/dwc/pcie-zx279133.c
+@@ -981,6 +981,64 @@
+ 		msleep(100);
+ 	}
+ 
++	/*
++	 * zte,pcie-retrain: on dual-RC MT7916 boards the second lane's partner
++	 * (master HIF 14c3:7906) sees its PERST# released early by the *first*
++	 * RC's SerDes init, so it may already have burned through detect/poll and
++	 * parked in Polling before this RC enables its own LTSSM. Both ends then
++	 * stay desynchronised and the kernel only reports "Device found, but not
++	 * active", leaving the closed-source mtwifi without its master HIF.
++	 *
++	 * Re-run training the way the DT comment always promised: drop this RC's
++	 * PERST# -> enable LTSSM -> release PERST#, up to 3 attempts, logging the
++	 * raw LTSSM field and CSR link status each round so a failure is
++	 * diagnosable without another build.
++	 */
++	if (of_property_read_bool(pci->dev->of_node, "zte,pcie-retrain") &&
++	    !zx279133_pcie_link_up(pci)) {
++		unsigned int attempt;
++
++		for (attempt = 1; attempt <= 3; attempt++) {
++			unsigned int i;
++
++			/* 1. Assert this RC's PERST# so the partner restarts cleanly */
++			val = readl(pcie->sys_base + pcie->perst_off);
++			writel(val & ~ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + pcie->perst_off);
++			usleep_range(2000, 2500);
++
++			/* 2. Enable LTSSM *before* releasing PERST# */
++			val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++			writel(val | ZX_PCIE_CSR_LTSSM_EN,
++			       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++			usleep_range(1000, 1200);
++
++			/* 3. Release PERST# */
++			val = readl(pcie->sys_base + pcie->perst_off);
++			writel(val | ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + pcie->perst_off);
++
++			/* 4. Wait up to 200 ms for the link to come up */
++			for (i = 0; i < 200; i++) {
++				if (zx279133_pcie_link_up(pci))
++					break;
++				msleep(1);
++			}
++
++			dev_info(pci->dev,
++				 "pcie-retrain attempt %u: link_up=%d ltssm_raw=%u csr=0x%08x\n",
++				 attempt, zx279133_pcie_link_up(pci),
++				 (unsigned int)FIELD_GET(PORT_LOGIC_LTSSM_STATE_MASK,
++							 dw_pcie_readl_dbi(pci, PCIE_PORT_DEBUG0)),
++				 readl(pcie->csr_base + ZX_PCIE_CSR_LINK_STATUS));
++
++			if (zx279133_pcie_link_up(pci))
++				break;
++
++			msleep(20);
++		}
++	}
++
+ 	return 0;
+ }
+ 
